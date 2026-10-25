@@ -45,6 +45,14 @@ jobs:
         run: |
           gh release view $env:GITHUB_REF_NAME 2>$null | Out-Null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $env:GITHUB_REF_NAME --title "Scratchpad $env:GITHUB_REF_NAME" --generate-notes
+            # The notes are the CHANGELOG.md section of this version ("## 2.2p" for tag v2.2p), if any.
+            $version = $env:GITHUB_REF_NAME.Substring(1)
+            $notes = @(); $inside = $false
+            foreach ($line in Get-Content CHANGELOG.md -Encoding utf8 -ErrorAction SilentlyContinue) {
+              if ($line -match '^## ') { $inside = $line -eq "## $version"; continue }
+              if ($inside) { $notes += $line }
+            }
+            ($notes -join "`n").Trim() | Set-Content notes.md -Encoding utf8
+            gh release create $env:GITHUB_REF_NAME --title "Scratchpad $env:GITHUB_REF_NAME" --notes-file notes.md --generate-notes
           }
           gh release upload $env:GITHUB_REF_NAME target\release\Scratchpad.exe --clobber

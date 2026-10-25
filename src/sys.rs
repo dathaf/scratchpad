@@ -153,6 +153,48 @@ pub fn load_icon(size: i32) -> HICON {
     }
 }
 
+/// The app icon as premultiplied BGRA pixels, top row first, for drawing it with Direct2D.
+pub fn icon_pixels(size: i32) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        let icon = load_icon(size);
+        if icon.is_invalid() {
+            return None;
+        }
+        let mut info = ICONINFO::default();
+        let ok = GetIconInfo(icon, &mut info).is_ok();
+        let _ = DestroyIcon(icon);
+        if !ok {
+            return None;
+        }
+        let mut header = BITMAPINFO::default();
+        header.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size,
+            biHeight: -size,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; (size * size * 4) as usize];
+        let dc = CreateCompatibleDC(None);
+        let lines = GetDIBits(dc, info.hbmColor, 0, size as u32, Some(pixels.as_mut_ptr() as *mut c_void), &mut header, DIB_RGB_COLORS);
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(info.hbmColor);
+        let _ = DeleteObject(info.hbmMask);
+        if lines != size {
+            return None;
+        }
+        for px in pixels.chunks_exact_mut(4) {
+            let a = px[3] as u32;
+            for c in &mut px[..3] {
+                *c = (*c as u32 * a / 255) as u8;
+            }
+        }
+        Some(pixels)
+    }
+}
+
 // ---------- Dark popup menus ----------
 
 /// Win32 popup menus only follow dark mode through two unexported uxtheme functions

@@ -125,6 +125,13 @@ impl App {
                     item(Kind::Cycle, tr("Darstellung", "Appearance"), [tr("Automatisch", "Automatic"), tr("Hell", "Light"), tr("Dunkel", "Dark")][position(&THEMES, &s.theme)], ID_CYCLE_THEME),
                     item(Kind::Cycle, "Material", [tr("Acryl", "Acrylic"), "Mica", "Liquid"][position(&MATERIALS, &s.material)], ID_CYCLE_MATERIAL),
                     MenuItem { level: s.tint.min(100), ..item(Kind::Slider, tr("Deckkraft", "Opacity"), format!("{} %", s.tint.min(100)), ID_TINT_SLIDER) },
+                ];
+                if s.material == "Glass" {
+                    let names = [tr("Keine", "None"), tr("Blau", "Blue"), tr("Türkis", "Teal"), tr("Violett", "Violet"),
+                        tr("Rosa", "Pink"), tr("Bernstein", "Amber"), tr("Grün", "Green")];
+                    items.push(item(Kind::Cycle, tr("Glasfarbe", "Glass colour"), names[glass_color_index(&s.glass_color)], ID_CYCLE_GLASS_COLOR));
+                }
+                items.extend([
                     separator(),
                     item(Kind::Cycle, tr("Titel", "Title"), mode(&s.title_mode), ID_CYCLE_TITLE),
                     item(Kind::Cycle, tr("Fensterknöpfe", "Window buttons"), mode(&s.buttons_mode), ID_CYCLE_BUTTONS),
@@ -134,12 +141,13 @@ impl App {
                     item(Kind::Cycle, tr("Zeilenabstand", "Line spacing"), spacing, ID_CYCLE_SPACING),
                     check(tr("Markdown-Formatierung", "Markdown styling"), ID_MARKDOWN, s.markdown),
                     check(tr("Klammern automatisch schließen", "Close brackets automatically"), ID_AUTO_PAIRS, s.auto_pairs),
+                    check(tr("Animiertes Schreiben", "Animated typing"), ID_ANIMATED_TYPING, s.animated_typing),
                     separator(),
                     item(Kind::Action, tr("Suchen …", "Find …"), tr("Strg + F", "Ctrl + F"), ID_FIND),
                     item(Kind::Action, tr("Ersetzen …", "Replace …"), tr("Strg + H", "Ctrl + H"), ID_REPLACE),
                     separator(),
                     item(Kind::Action, tr("Speicherort …", "Note folder …"), folder, ID_FOLDER_PICK),
-                ];
+                ]);
                 if s.note_folder.is_some() {
                     items.push(item(Kind::Action, tr("Standardordner verwenden", "Use default folder"), "", ID_FOLDER_DEFAULT));
                 }
@@ -261,10 +269,9 @@ impl App {
         let margin = menu.margin;
         let card = rect(margin, margin, WIDTH, height);
         if margin == 0.0 {
-            // Glass: a translucent pane over the blurred background, with sheen and a lit rim.
-            g.dc.Clear(Some(&fade(p.card_bg, if p.dark { 0.62 } else { 0.58 })));
-            g.fill_round_gradient(rect(0.0, 0.0, WIDTH, height.min(110.0)), 0.0, self.white(0.08, 0.50), self.white(0.0, 0.0));
-            g.stroke_round_gradient(rect(0.75, 0.75, WIDTH - 1.5, height - 1.5), 7.5, self.white(0.40, 0.95), self.white(0.07, 0.32), 1.0);
+            // Glass, menu tier: a wash of the menu surface over the system's heavy blur, and the glass edge.
+            g.dc.Clear(Some(&if p.dark { rgba(0x16, 0x16, 0x1B, MENU_WASH) } else { rgba(0xF6, 0xF7, 0xF9, MENU_WASH) }));
+            self.draw_glass_edge(g, rect(0.0, 0.0, WIDTH, height), 8.0, 1.0);
         } else {
             // Soft shadow: a few stacked, growing, nearly transparent rounded rectangles.
             for layer in 1..=9 {
@@ -275,10 +282,13 @@ impl App {
             g.stroke_round(card, 10.0, p.card_border, 1.0);
         }
 
+        // On glass the separators are quiet inset hairlines and the hovered row a rounder pill.
+        let glass = margin == 0.0;
+        let (rule_inset, rule, pill) = if glass { (16.0, fade(p.fg, 0.10), 7.0) } else { (12.0, p.card_border, 5.0) };
         let mut y = card.top + PADDING;
         for (index, item) in menu.items.iter().enumerate() {
             if item.kind == Kind::Separator {
-                g.fill_rect(rect(card.left + 12.0, y + 5.0, WIDTH - 24.0, 1.0), p.card_border);
+                g.fill_rect(rect(card.left + rule_inset, y + 5.0, WIDTH - rule_inset * 2.0, 1.0), rule);
                 y += SEPARATOR_H;
                 continue;
             }
@@ -290,7 +300,7 @@ impl App {
             let on_more = hot && menu.on_more && item.more != 0;
             let hot = hot && !on_more;
             if hot {
-                g.fill_round(row, 5.0, p.highlight);
+                g.fill_round(row, pill, p.highlight);
             } else if on_more {
                 g.fill_round(more, 6.0, p.hover); // like the title bar's own buttons
             }
@@ -386,6 +396,7 @@ impl App {
         let (first, count, current) = match id {
             ID_CYCLE_THEME => (ID_THEME, THEMES.len(), position(&THEMES, &s.theme)),
             ID_CYCLE_MATERIAL => (ID_MATERIAL, MATERIALS.len(), position(&MATERIALS, &s.material)),
+            ID_CYCLE_GLASS_COLOR => (ID_GLASS_COLOR, GLASS_COLORS.len(), glass_color_index(&s.glass_color)),
             ID_CYCLE_TITLE => (ID_TITLE_MODE, MODES.len(), position(&MODES, &s.title_mode)),
             ID_CYCLE_BUTTONS => (ID_BUTTONS_MODE, MODES.len(), position(&MODES, &s.buttons_mode)),
             ID_CYCLE_STYLE => (ID_BUTTON_STYLE, STYLES.len(), position(&STYLES, &s.button_style)),

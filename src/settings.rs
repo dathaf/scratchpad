@@ -37,7 +37,11 @@ pub struct Settings {
     pub markdown: bool,
     /// Close brackets and quotes automatically (offered dimmed first).
     pub auto_pairs: bool,
+    /// Typed letters fade in and the caret glides after them.
+    pub animated_typing: bool,
     pub language: String, // German | English
+    /// Tint of the Liquid glass: None | Blue | Teal | Violet | Pink | Amber | Green.
+    pub glass_color: String,
 }
 
 impl Default for Settings {
@@ -61,7 +65,9 @@ impl Default for Settings {
             line_spacing: 0.0,
             markdown: true,
             auto_pairs: true,
+            animated_typing: false,
             language: if crate::sys::system_is_german() { "German" } else { "English" }.into(),
+            glass_color: "Blue".into(),
         }
     }
 }

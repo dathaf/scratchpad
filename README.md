@@ -23,6 +23,10 @@ about 9 MB of memory.
   system's font list), adjustable size and line spacing.
 - **Translucent backdrop**: Acrylic, Mica or Liquid, with adjustable opacity; light, dark or
   following Windows.
+- **Liquid glass**: a curved glass rim with a colour of your choice; the menu, the find bar (a
+  floating capsule) and the About dialog are frosted glass too, and the scrollbar only shows
+  while you scroll.
+- **Animated typing** (optional): new letters fade in and the caret glides to its place.
 - **Title bar your way**: round buttons on the left or symbols on the right, shown always, on
   hover or never.
 - **Brackets that close themselves**: after `(`, `[`, `{`, `<` or `"` the partner shows dimmed

@@ -4,6 +4,7 @@
 //! typing fast no matter how long the note is.
 
 use std::time::{Duration, Instant};
+use windows::core::{IUnknown, Interface};
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -21,6 +22,8 @@ pub const BASELINE: f32 = 0.8;
 const HEADING_SCALE: [f32; 6] = [1.5, 1.3, 1.15, 1.0, 1.0, 1.0];
 /// Font size that makes the ** of bold text vanish (DirectWrite does not accept zero).
 const HIDDEN_SIZE: f32 = 0.01;
+/// How long a typed letter takes to fade in (seconds), with animated typing on.
+const FADE: f32 = 0.16;
 
 /// Consecutive edits of the same kind are merged into one undo step.
 #[derive(Clone, Copy, PartialEq)]
@@ -214,6 +217,18 @@ pub struct Editor {
     ghost: Option<(usize, u16)>,
     /// Positions of the closing brackets the editor added itself; typing one there steps over it.
     closers: Vec<usize>,
+    /// Animated typing: new letters fade in and the caret glides. Off by default.
+    pub animate: bool,
+    /// Letters still fading in: position, when typed, and the colour they end in once read
+    /// from the fresh layout (links and dimmed marks keep theirs).
+    fresh: Vec<(usize, Instant, Option<Color>)>,
+    /// Text length right after the last typed letter; any other change drops the fading letters.
+    fresh_len: usize,
+    /// Where the gliding caret is drawn (x, y relative to the text) and when it was last moved.
+    caret_shown: Option<(f32, f32)>,
+    caret_time: Instant,
+    caret_target: (f32, f32),
+    caret_speed: (f32, f32),
 }
 
 /// The closing partner of a bracket or quote that is completed automatically.
@@ -323,7 +338,7 @@ impl Editor {
             paras: Vec::new(), tops: Vec::new(), total_height: 0.0, tops_valid: false,
             desired_x: None, undo: Vec::new(), redo: Vec::new(), last_edit: Edit::None, last_edit_time: Instant::now(),
             link_brush: None, muted_brush: None, line_spacing: 0.0, markdown: true, highlights: Vec::new(),
-            ghost: None, closers: Vec::new(),
+            ghost: None, closers: Vec::new(), animate: false, fresh: Vec::new(), fresh_len: 0, caret_shown: None, caret_time: Instant::now(), caret_target: (0.0, 0.0), caret_speed: (0.0, 0.0),
         };
         editor.rebuild_paragraphs(None);
         editor
@@ -1198,7 +1213,86 @@ impl Editor {
         self.position_of(self.caret).2
     }
 
+    // ---------- Animated typing ----------
+
+    /// One letter was typed at `at`: the text grew by exactly that letter.
+    pub fn note_typed(&mut self, at: usize) {
+        if !self.animate {
+            return;
+        }
+        for entry in &mut self.fresh {
+            if entry.0 >= at {
+                entry.0 += 1;
+            }
+        }
+        self.fresh.push((at, Instant::now(), None));
+        self.fresh_len = self.text.len();
+    }
+
+    /// Letters still fading in, or the caret still on its way.
+    pub fn animating(&self) -> bool {
+        !self.fresh.is_empty() || self.caret_shown.is_some_and(|shown| shown != self.caret_target)
+    }
+
+    /// Drops letters that have faded in, and all of them after any other edit; their
+    /// paragraphs are laid out again, which brings back their own colours.
+    fn settle_fresh(&mut self) {
+        let len = self.text.len();
+        let stale = !self.animate || len != self.fresh_len;
+        let mut i = 0;
+        while i < self.fresh.len() {
+            let (at, when, _) = self.fresh[i];
+            if stale || when.elapsed().as_secs_f32() >= FADE {
+                let para = self.para_of(at.min(len));
+                self.paras[para].layout = None;
+                self.fresh.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Where to draw the caret: on its way to the real position with animated typing on.
+    fn glide_caret(&mut self, tx: f32, ty: f32) -> (f32, f32) {
+        // A long pause since the last frame must not make the first step a jump.
+        let dt = self.caret_time.elapsed().as_secs_f32().min(1.0 / 60.0);
+        self.caret_time = Instant::now();
+        let shown = match self.caret_shown {
+            Some((x, y)) if self.animate && (x - tx).abs() + (y - ty).abs() < 400.0 => {
+                // A stiff, slightly underdamped spring: quick off the mark, a hint of overshoot.
+                let (omega, damping) = (55.0, 0.68);
+                // One step per frame is too coarse for so stiff a spring and damps away the overshoot.
+                let h = dt / 4.0;
+                let spring = |mut pos: f32, mut speed: f32, target: f32| {
+                    for _ in 0..4 {
+                        speed += (omega * omega * (target - pos) - 2.0 * damping * omega * speed) * h;
+                        pos += speed * h;
+                    }
+                    (pos, speed)
+                };
+                let ((nx, vx), (ny, vy)) = (spring(x, self.caret_speed.0, tx), spring(y, self.caret_speed.1, ty));
+                self.caret_speed = (vx, vy);
+                if (nx - tx).abs() < 0.2 && (ny - ty).abs() < 0.2 && vx.abs() + vy.abs() < 5.0 { (tx, ty) } else { (nx, ny) }
+            }
+            _ => (tx, ty),
+        };
+        if shown == (tx, ty) {
+            self.caret_speed = (0.0, 0.0);
+        }
+        self.caret_shown = Some(shown);
+        self.caret_target = (tx, ty);
+        shown
+    }
+
     // ---------- Drawing ----------
+
+    /// Colour a range of the layout is drawn in, if a brush was set for it (links, dimmed marks).
+    unsafe fn effect_color(layout: &IDWriteTextLayout, at: u32) -> Option<Color> {
+        let mut effect: Option<IUnknown> = None;
+        layout.GetDrawingEffect(at, &mut effect, None).ok()?;
+        let brush: ID2D1SolidColorBrush = effect?.cast().ok()?;
+        Some(brush.GetColor())
+    }
 
     unsafe fn fill_range(g: &Gfx, layout: &IDWriteTextLayout, start: usize, end: usize, x: f32, top: f32, color: Color) {
         let mut count = 0u32;
@@ -1257,6 +1351,7 @@ impl Editor {
         text_color: Color, selection_color: Color, highlight_color: Color, caret_color: Option<Color>)
     {
         self.sync_markers();
+        self.settle_fresh();
         self.ensure_tops();
         let origin = y - self.scroll;
         let (selection_start, selection_end) = self.selection();
@@ -1293,16 +1388,45 @@ impl Editor {
                 }
             }
 
+            // Fading letters are left out of the paragraph and drawn on their own afterwards, each
+            // clipped to its cell, so only that letter is drawn again with its own opacity.
+            let mut popping = Vec::new();
+            if self.fresh.iter().any(|e| e.0 >= start && e.0 < end) {
+                let clear = g.dc.CreateSolidColorBrush(&Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, None).ok();
+                for entry in self.fresh.iter_mut().filter(|e| e.0 >= start && e.0 < end) {
+                    let at = (entry.0 - start) as u32;
+                    let base = *entry.2.get_or_insert_with(|| Self::effect_color(&layout, at).unwrap_or(text_color));
+                    if let Some(clear) = &clear {
+                        let _ = layout.SetDrawingEffect(clear, DWRITE_TEXT_RANGE { startPosition: at, length: 1 });
+                    }
+                    popping.push((at, (entry.1.elapsed().as_secs_f32() / FADE).min(1.0), base));
+                }
+            }
             g.brush.SetColor(&text_color);
             g.dc.DrawTextLayout(D2D_POINT_2F { x, y: top }, &layout, &g.brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            for (at, t, base) in popping {
+                let (mut cx, mut cy) = (0.0, 0.0);
+                let mut cell = DWRITE_HIT_TEST_METRICS::default();
+                let _ = layout.HitTestTextPosition(at, false, &mut cx, &mut cy, &mut cell);
+                // Fast start, soft landing: most of the letter is there within the first frames.
+                let alpha = 1.0 - (1.0 - t).powi(4);
+                let Ok(brush) = g.dc.CreateSolidColorBrush(&Color { a: base.a * alpha, ..base }, None) else { continue };
+                let _ = layout.SetDrawingEffect(&brush, DWRITE_TEXT_RANGE { startPosition: at, length: 1 });
+                let clip = rect(x + cell.left, top + cell.top, cell.width.max(1.0), cell.height + 1.0);
+                g.dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                g.dc.DrawTextLayout(D2D_POINT_2F { x, y: top }, &layout, &g.brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                g.dc.PopAxisAlignedClip();
+            }
         }
 
         if let (Some(close), Some(brush)) = (self.ghost(), self.muted_brush.clone()) {
             self.draw_ghost(g, close, x, origin, &brush);
         }
 
-        if let Some(color) = caret_color {
-            let (cx, mut cy, mut height) = self.position_of(self.caret);
+        // The gliding caret is followed even while it blinks off; otherwise only a shown caret is placed.
+        if let Some(color) = caret_color.or(self.animate.then_some(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })) {
+            let (tx, ty, mut height) = self.position_of(self.caret);
+            let (cx, mut cy) = self.glide_caret(tx, ty);
             if self.line_spacing > 0.0 {
                 // With a fixed line height the line is taller than the letters: keep the caret
                 // at letter height, sitting on the baseline.
@@ -1310,7 +1434,9 @@ impl Editor {
                 cy += height * BASELINE - font_size * 0.97;
                 height = font_size * 1.25;
             }
-            g.fill_rect(rect(x + cx - 0.5, origin + cy, 1.5, height), color);
+            if color.a > 0.0 {
+                g.fill_rect(rect(x + cx - 0.5, origin + cy, 1.5, height), color);
+            }
         }
 
         // Far-away paragraphs keep only their height; their layouts are rebuilt when scrolled to.
@@ -1597,5 +1723,29 @@ mod tests {
         let mut e = editor("ab");
         e.select_range(0, 1);
         assert!(!e.indent()); // within one line Tab stays a normal tab
+    }
+
+    #[test]
+    fn typed_letters_fade_in_and_any_other_edit_drops_them() {
+        let mut e = editor("ab");
+        e.set_caret(1, false);
+        e.note_typed(1); // off: nothing to animate
+        assert!(e.fresh.is_empty());
+
+        e.animate = true;
+        e.insert(&[0x78], Edit::Type); // "axb"
+        e.note_typed(1);
+        e.set_caret(1, false);
+        e.insert(&[0x79], Edit::Type); // "ayxb": the earlier letter moves on by one
+        e.note_typed(1);
+        let positions: Vec<usize> = e.fresh.iter().map(|f| f.0).collect();
+        assert_eq!(positions, vec![2, 1]);
+        e.settle_fresh();
+        assert_eq!(e.fresh.len(), 2); // still fading
+        assert!(e.animating());
+
+        e.insert(&[0x7A, 0x7A], Edit::Other); // pasted, not typed
+        e.settle_fresh();
+        assert!(e.fresh.is_empty());
     }
 }

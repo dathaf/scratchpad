@@ -58,6 +58,7 @@ const T_SAVE: usize = 1;
 const T_BLINK: usize = 2;
 const T_ANIM: usize = 3;
 const T_SAVED_LABEL: usize = 4;
+const T_SCROLLBAR: usize = 5;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_TRAY: u32 = WM_APP + 1;
@@ -108,16 +109,67 @@ const ID_MARKDOWN: usize = 195;
 const ID_REPLACE: usize = 196;
 const ID_FONT_PICK: usize = 197;
 const ID_AUTO_PAIRS: usize = 198;
+const ID_ANIMATED_TYPING: usize = 199;
+const ID_GLASS_COLOR: usize = 210; // +0 None … +6 Green, as in GLASS_COLORS
+const ID_CYCLE_GLASS_COLOR: usize = 220;
 const MENU_CLASS: PCWSTR = w!("ScratchpadMenu");
 /// Shown in the Info card; the "p" stands for performance. Cargo.toml carries the same
 /// number without the letter (2.1.0), because Cargo does not accept a suffix like this.
-const VERSION: &str = "2.1p";
+const VERSION: &str = "2.2p";
 
 const THEMES: [&str; 3] = ["Auto", "Light", "Dark"];
 const MATERIALS: [&str; 3] = ["Acrylic", "Mica", "Glass"];
 const MODES: [&str; 3] = ["Always", "Hover", "Never"];
 const STYLES: [&str; 2] = ["Dots", "Symbols"];
 const LANGUAGES: [&str; 2] = ["German", "English"];
+/// Tints of the Liquid glass and how strongly the colour shows in the background.
+const GLASS_COLORS: [(&str, [u8; 3]); 7] = [("None", [0, 0, 0]), ("Blue", [90, 150, 255]), ("Teal", [40, 200, 190]),
+    ("Violet", [170, 110, 255]), ("Pink", [255, 110, 170]), ("Amber", [255, 180, 70]), ("Green", [110, 210, 120])];
+const GLASS_TINT: f32 = 0.10;
+
+/// How much a glass panel hides of what lies behind it. Values follow a CSS liquid-glass
+/// recipe: the glass itself is colourless, its colour comes from what lies behind it.
+#[derive(Clone, Copy, PartialEq)]
+enum Tier {
+    /// Floats over the note (find bar): milky, so the text only shimmers through.
+    Menu,
+    /// A dialog over the dimmed note (Info, hotkey): light blur, refraction, a frost layer.
+    Modal,
+}
+
+impl Tier {
+    /// Blur (standard deviation, DIPs) and saturation of what shows through.
+    fn frost(self) -> (f32, f32) {
+        match self { Tier::Menu => (7.0, 1.4), Tier::Modal => (3.0, 1.25) }
+    }
+
+    fn radius(self) -> f32 {
+        match self { Tier::Menu => 12.0, Tier::Modal => 20.0 }
+    }
+
+    /// Drop shadow: offset down, blur, opacity. Kept light, as the 2027 glass separates
+    /// panels by their edge rather than by a heavy shadow.
+    fn shadow(self, dark: bool) -> (f32, f32, f32) {
+        match (self, dark) {
+            (Tier::Menu, true) => (8.0, 24.0, 0.30),
+            (Tier::Menu, false) => (6.0, 20.0, 0.08),
+            (Tier::Modal, true) => (10.0, 28.0, 0.20),
+            (Tier::Modal, false) => (6.0, 22.0, 0.06),
+        }
+    }
+}
+
+const MENU_WASH: u8 = 110;
+
+/// Panel size in pixels, tier and dark theme: what a cached shadow was drawn for.
+type ShadowKey = (u32, u32, bool, bool);
+/// Edge highlights shared by every glass tier, (dark, light): the top inset line, the
+/// hairline all round, the extra light at the bottom. Only a hint of inner light at the top.
+const RIM_TOP: (f32, f32) = (0.24, 0.32);
+const RIM_HAIRLINE: (f32, f32) = (0.10, 0.12);
+const RIM_BOTTOM: (f32, f32) = (0.06, 0.06);
+/// Radius of the round window buttons.
+const LIGHT_R: f32 = 7.0;
 
 const DWMWA_USE_IMMERSIVE_DARK_MODE_: i32 = 20;
 const DWMWA_SYSTEMBACKDROP_TYPE_: i32 = 38;
@@ -350,6 +402,19 @@ struct App {
     a_title: f32,
     a_buttons: f32,
     a_tools: f32,
+    /// Hover glow of each title bar button (index `Btn as usize`).
+    a_hover: [f32; 5],
+    /// The traffic lights flowing together into one glass capsule while the pointer is over them.
+    a_merge: f32,
+    /// Fade-in of the find bar, the Info card and the hotkey card.
+    a_search: f32,
+    a_info: f32,
+    a_hotkey: f32,
+    /// Glass only: the thin scrollbar shows while scrolling, hovered or dragged, then fades.
+    a_scrollbar: f32,
+    scrollbar_hover: bool,
+    scroll_recent: bool,
+    scroll_seen: f32,
 
     // Mouse interaction in the editor.
     selecting: bool,
@@ -378,6 +443,11 @@ struct App {
     info_open: bool,
     /// Pre-rendered light fade for the glass look (for dark theme?, strip); belongs to `gfx`.
     sheen: Option<(bool, ID2D1Bitmap)>,
+    glass_brushes: Option<GlassBrushes>,
+    /// Pre-rendered drop shadows of glass panels, by size, tier and theme; belong to `gfx`.
+    shadows: RefCell<Vec<(ShadowKey, ID2D1Bitmap)>>,
+    /// The app icon for the Info card, by pixel size; belongs to `gfx`.
+    app_icon: RefCell<Option<(u32, ID2D1Bitmap)>>,
 
     /// The settings menu: its popup window is created on first use and then reused.
     menu_hwnd: HWND,
@@ -389,6 +459,35 @@ struct App {
 
     tray_icon: HICON,
     taskbar_created: u32,
+}
+
+/// Gradient brushes of the glass look. Making one costs more than drawing with it, so they are
+/// kept for as long as theme and window size stay the same.
+struct GlassBrushes {
+    key: (bool, u32, u32),
+    rim: ID2D1LinearGradientBrush,
+    /// Per traffic light: the soft glint on its upper half.
+    lights: Vec<ID2D1LinearGradientBrush>,
+}
+
+/// Position of a stored glass colour in GLASS_COLORS; an unknown value counts as blue.
+fn glass_color_index(name: &str) -> usize {
+    GLASS_COLORS.iter().position(|(n, _)| *n == name).unwrap_or(1)
+}
+
+/// Moves `value` by `step` towards `target`; true once it is there.
+fn approach(value: &mut f32, target: f32, step: f32) -> bool {
+    *value = if *value < target { (*value + step).min(target) } else { (*value - step).max(target) };
+    *value == target
+}
+
+/// Soft start and end for an animation running linearly from 0 to 1.
+fn ease(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn lighten(c: Color, amount: f32) -> Color {
+    Color { r: c.r + (1.0 - c.r) * amount, g: c.g + (1.0 - c.g) * amount, b: c.b + (1.0 - c.b) * amount, a: c.a }
 }
 
 fn loword(v: isize) -> i32 {
@@ -407,6 +506,7 @@ impl App {
         let format = fonts.editor_format(&family, settings.font_size, settings.line_spacing);
         let mut editor = Editor::new(fonts.dwrite.clone(), format, &settings::load_note(&note_path));
         editor.set_style(settings.line_spacing, settings.markdown);
+        editor.animate = settings.animated_typing;
         let mut client = RECT::default();
         let _ = GetClientRect(hwnd, &mut client);
         let dpi = GetDpiForWindow(hwnd) as f32;
@@ -435,6 +535,15 @@ impl App {
             a_title: 0.0,
             a_buttons: 0.0,
             a_tools: 0.0,
+            a_hover: [0.0; 5],
+            a_merge: 0.0,
+            a_search: 0.0,
+            a_info: 0.0,
+            a_hotkey: 0.0,
+            a_scrollbar: 0.0,
+            scrollbar_hover: false,
+            scroll_recent: false,
+            scroll_seen: 0.0,
             selecting: false,
             thumb_drag: None,
             last_click: Instant::now(),
@@ -453,6 +562,9 @@ impl App {
             dialog_open: false,
             info_open: false,
             sheen: None,
+            glass_brushes: None,
+            shadows: RefCell::new(Vec::new()),
+            app_icon: RefCell::new(None),
             menu_hwnd: HWND::default(),
             menu: None,
             cell_ptr: 0,
@@ -497,8 +609,12 @@ impl App {
         (self.view_bottom() - self.text_top()).max(10.0)
     }
 
-    /// The text moves down while the find bar is open, so the bar never covers a hit.
+    /// The text moves down while the find bar is open, so the bar never covers a hit. In glass
+    /// mode the bar floats over the text instead and `show_match` scrolls hits out from under it.
     fn search_offset(&self) -> f32 {
+        if self.glass() {
+            return 0.0;
+        }
         match &self.search { Some(s) if s.replace_mode => 76.0, Some(_) => 40.0, None => 0.0 }
     }
 
@@ -540,11 +656,11 @@ impl App {
     }
 
     fn light_center(index: usize) -> (f32, f32) {
-        (20.0 + 20.0 * index as f32, TITLE_H / 2.0)
+        (21.0 + 22.0 * index as f32, TITLE_H / 2.0)
     }
 
     fn rect_lights(&self) -> D2D_RECT_F {
-        rect(10.0, 10.0, 60.0, 20.0)
+        rect(10.0, 9.0, 66.0, 22.0)
     }
 
     fn button_at(&self, x: f32, y: f32) -> Option<Btn> {
@@ -561,7 +677,7 @@ impl App {
         for (i, button) in order.into_iter().enumerate() {
             let hit = if self.dots_style() {
                 let (cx, cy) = Self::light_center(i);
-                (x - cx).abs() <= 8.0 && (y - cy).abs() <= 8.0
+                (x - cx).abs() <= 9.0 && (y - cy).abs() <= 9.0
             } else {
                 contains(&self.rect_win_button(i), x, y)
             };
@@ -583,7 +699,7 @@ impl App {
         let track_h = self.view_bottom() - 2.0 - track_top;
         let thumb_h = (track_h * view / content).max(24.0).min(track_h);
         let max_scroll = self.editor.max_scroll(view);
-        let thumb_top = track_top + (track_h - thumb_h) * if max_scroll > 0.0 { self.editor.scroll / max_scroll } else { 0.0 };
+        let thumb_top = track_top + (track_h - thumb_h) * if max_scroll > 0.0 { self.editor.scroll.max(0.0) / max_scroll } else { 0.0 };
         Some((track_top, track_h, thumb_top, thumb_h))
     }
 
@@ -657,15 +773,40 @@ impl App {
         self.invalidate();
     }
 
+    /// Where the other animated values are heading: hover glow, merged lights, panels.
+    fn effect_targets(&self) -> ([f32; 5], f32, [f32; 4]) {
+        let on = |b: bool| if b { 1.0 } else { 0.0 };
+        let mut hover = [0.0; 5];
+        if let Some(button) = self.hot {
+            hover[button as usize] = 1.0;
+        }
+        (hover, on(self.lights_hover), [on(self.search.is_some()), on(self.info_open), on(self.recording), on(self.scrollbar_wanted())])
+    }
+
+    fn scrollbar_wanted(&self) -> bool {
+        self.scroll_recent || self.scrollbar_hover || self.thumb_drag.is_some()
+    }
+
+    fn effects_settled(&self) -> bool {
+        let (hover, merge, panels) = self.effect_targets();
+        hover == self.a_hover && merge == self.a_merge && panels == [self.a_search, self.a_info, self.a_hotkey, self.a_scrollbar]
+    }
+
     unsafe fn tick_animation(&mut self) {
         let targets = self.chrome_targets();
-        let step = 15.0 / 140.0;
-        let approach = |value: &mut f32, target: f32| {
-            *value = if *value < target { (*value + step).min(target) } else { (*value - step).max(target) };
-            *value == target
-        };
-        let done = [approach(&mut self.a_title, targets.0), approach(&mut self.a_buttons, targets.1), approach(&mut self.a_tools, targets.2)];
-        if done.iter().all(|d| *d) {
+        let chrome = 15.0 / 140.0;
+        let mut done = [approach(&mut self.a_title, targets.0, chrome), approach(&mut self.a_buttons, targets.1, chrome),
+            approach(&mut self.a_tools, targets.2, chrome)].iter().all(|d| *d);
+        let (hover, merge, panels) = self.effect_targets();
+        for (value, target) in self.a_hover.iter_mut().zip(hover) {
+            done &= approach(value, target, 15.0 / 120.0);
+        }
+        done &= approach(&mut self.a_merge, merge, 15.0 / 180.0);
+        for (value, target) in [&mut self.a_search, &mut self.a_info, &mut self.a_hotkey, &mut self.a_scrollbar].into_iter().zip(panels) {
+            done &= approach(value, target, 15.0 / 150.0);
+        }
+        done &= !self.editor.animating();
+        if done {
             let _ = KillTimer(self.hwnd, T_ANIM);
         }
         self.invalidate();
@@ -685,6 +826,11 @@ impl App {
         let lights = over && self.dots_style() && self.buttons_enabled() && contains(&self.rect_lights(), x, y);
         if hover != self.chrome_hover {
             self.chrome_hover = hover;
+            self.update_chrome();
+        }
+        let bar = over && self.glass() && x >= self.w - 14.0 && y >= VIEW_TOP && y < self.view_bottom();
+        if bar != self.scrollbar_hover {
+            self.scrollbar_hover = bar;
             self.update_chrome();
         }
         if hot != self.hot || lights != self.lights_hover {
@@ -720,14 +866,36 @@ impl App {
                     gfx.link_brush.SetColor(&self.pal.accent);
                     gfx.muted_brush.SetColor(&self.pal.muted);
                     self.editor.set_brushes(gfx.link_brush.clone(), gfx.muted_brush.clone());
-                    self.sheen = None; // bitmaps belong to the surface they were created on
+                    // bitmaps belong to the surface they were created on
+                    self.sheen = None;
+                    self.glass_brushes = None;
+                    self.shadows.borrow_mut().clear();
+                    *self.app_icon.borrow_mut() = None;
                     self.gfx = Some(gfx);
                 }
                 Err(_) => return,
             }
         }
-        if matches!(area, Some(a) if a.left <= 0 && a.top <= 0 && a.right >= pw as i32 && a.bottom >= ph as i32) {
+        // Frost and refraction under glass panels read the finished frame back, which needs a full repaint.
+        if matches!(area, Some(a) if a.left <= 0 && a.top <= 0 && a.right >= pw as i32 && a.bottom >= ph as i32)
+            || (self.glass() && (self.info_open || self.recording || self.search.is_some())) {
             area = None;
+        }
+        // Panels grow in softly but vanish at once, except the Info card, which also fades out.
+        if self.search.is_none() {
+            self.a_search = 0.0;
+        }
+        if !self.recording {
+            self.a_hotkey = 0.0;
+        }
+        // Every kind of scrolling (wheel, caret, find) shows the glass scrollbar for a second.
+        if self.glass() && self.editor.scroll != self.scroll_seen {
+            self.scroll_seen = self.editor.scroll;
+            self.scroll_recent = true;
+            SetTimer(self.hwnd, T_SCROLLBAR, 1000, None);
+        }
+        if !self.effects_settled() {
+            SetTimer(self.hwnd, T_ANIM, 15, None);
         }
         let g = self.gfx.take().unwrap();
         g.dc.BeginDraw();
@@ -743,8 +911,10 @@ impl App {
             let base = if self.pal.dark { 0.30 } else { 0.38 };
             tint = base + (1.0 - base) * tint;
         }
-        g.dc.Clear(Some(&fade(self.pal.fallback_bg, tint)));
+        let background = if self.glass() { self.tinted(self.pal.fallback_bg, GLASS_TINT) } else { self.pal.fallback_bg };
+        g.dc.Clear(Some(&fade(background, tint)));
         if self.glass() {
+            self.prepare_glass_brushes(&g);
             self.draw_glass_sheen(&g);
         }
         self.draw_title_bar(&g);
@@ -753,7 +923,7 @@ impl App {
         if self.recording {
             self.draw_hotkey_overlay(&g);
         }
-        if self.info_open {
+        if self.info_open || self.a_info > 0.0 {
             self.draw_info_overlay(&g);
         }
         if self.glass() {
@@ -786,29 +956,141 @@ impl App {
         let dark = self.pal.dark;
         // The fade is computed once per theme and then only stretched over the top of the window.
         if self.sheen.as_ref().map(|(for_dark, _)| *for_dark) != Some(dark) {
-            self.sheen = g.fade_strip(if dark { 0.10 } else { 0.46 }).ok().map(|strip| (dark, strip));
+            self.sheen = g.fade_strip(if dark { 0.07 } else { 0.30 }).ok().map(|strip| (dark, strip));
         }
         if let Some((_, strip)) = &self.sheen {
             g.draw_stretched(strip, rect(0.0, 0.0, self.w, 170.0f32.min(self.h * 0.6)));
         }
     }
 
-    /// Bright line along the window edge: the light caught by the rim of the glass.
+    /// The chosen glass colour, or None for clear glass.
+    fn glass_rgb(&self) -> Option<[u8; 3]> {
+        let index = glass_color_index(&self.settings.glass_color);
+        (index > 0).then(|| GLASS_COLORS[index].1)
+    }
+
+    /// `c` with `amount` of the glass colour mixed in.
+    fn tinted(&self, c: Color, amount: f32) -> Color {
+        let Some([r, g, b]) = self.glass_rgb() else { return c };
+        let mix = |from: f32, to: u8| from + (to as f32 / 255.0 - from) * amount;
+        Color { r: mix(c.r, r), g: mix(c.g, g), b: mix(c.b, b), a: c.a }
+    }
+
+    /// Makes the gradient brushes of the glass look when the theme or window size changed.
+    unsafe fn prepare_glass_brushes(&mut self, g: &Gfx) {
+        let key = (self.pal.dark, self.w.to_bits(), self.h.to_bits());
+        if self.glass_brushes.as_ref().is_some_and(|b| b.key == key) {
+            return;
+        }
+        let white = |a: f32| Color { r: 1.0, g: 1.0, b: 1.0, a };
+        let (top, bottom) = if self.pal.dark { (0.20, 0.07) } else { (0.62, 0.26) };
+        let make = || -> Result<GlassBrushes> {
+            let rim = g.gradient((0.0, 0.0), (0.0, self.h), &[(0.0, white(top)), (0.3, white(bottom)), (1.0, white(bottom))])?;
+            let mut lights = Vec::new();
+            for i in 0..3 {
+                let (_, cy) = Self::light_center(i);
+                lights.push(g.gradient((0.0, cy - LIGHT_R), (0.0, cy + 1.0), &[(0.0, white(0.32)), (1.0, white(0.0))])?);
+            }
+            Ok(GlassBrushes { key, rim, lights })
+        };
+        self.glass_brushes = make().ok();
+    }
+
+    /// The rim of the glass: a fine line, a little brighter at the top where the light falls in.
     unsafe fn draw_glass_rim(&self, g: &Gfx) {
         // Flush with the window edge and with the same 8-DIP corner radius Windows 11 uses, so
         // there is no gap between it and a window border Windows may draw around it.
         let radius = if IsZoomed(self.hwnd).as_bool() { 0.0 } else { 8.0 };
         let edge = rect(0.5, 0.5, self.w - 1.0, self.h - 1.0);
-        g.stroke_round_gradient(edge, radius, self.white(0.42, 0.95), self.white(0.14, 0.42), 1.0);
+        if let Some(brushes) = &self.glass_brushes {
+            g.stroke_round_brush(edge, radius, &brushes.rim, 1.0);
+        }
     }
 
-    /// A raised panel (find bar, overlay cards): frosted and rimmed in glass mode, plain otherwise.
-    unsafe fn draw_card(&self, g: &Gfx, r: D2D_RECT_F, radius: f32) {
+    fn panel_radius(&self, tier: Tier) -> f32 {
+        match (self.glass(), tier) {
+            (true, _) => tier.radius(),
+            (false, Tier::Menu) => 8.0,
+            (false, Tier::Modal) => 12.0,
+        }
+    }
+
+    /// The glass frame's outer border: a dark hairline on light, a faint white one on dark.
+    fn glass_border(&self) -> Color {
+        if self.pal.dark { rgba(255, 255, 255, 20) } else { rgba(30, 33, 45, 31) }
+    }
+
+    /// The polished edge of a glass surface: an outer border, grey along top and bottom and
+    /// darker on the sides as in the 2027 glass, then inside it a hairline that is a little
+    /// brighter along the top and the bottom.
+    unsafe fn draw_glass_edge(&self, g: &Gfx, r: D2D_RECT_F, radius: f32, a: f32) {
+        let pick = |v: (f32, f32)| if self.pal.dark { v.0 } else { v.1 };
+        let white = |alpha: f32| Color { r: 1.0, g: 1.0, b: 1.0, a: alpha * a };
+        let edge = D2D_RECT_F { left: r.left + 0.5, top: r.top + 0.5, right: r.right - 0.5, bottom: r.bottom - 0.5 };
+        let side = if self.pal.dark { rgba(0, 0, 0, 102) } else { rgba(30, 33, 45, 64) };
+        let k = (radius.max(3.0) / (edge.right - edge.left)).min(0.45);
+        let stops = [(0.0, fade(side, a)), (k, fade(self.glass_border(), a)), (1.0 - k, fade(self.glass_border(), a)), (1.0, fade(side, a))];
+        if let Ok(brush) = g.gradient((edge.left, 0.0), (edge.right, 0.0), &stops) {
+            g.stroke_round_brush(edge, radius - 0.5, &brush, 1.0);
+        }
+        let inner = D2D_RECT_F { left: r.left + 1.5, top: r.top + 1.5, right: r.right - 1.5, bottom: r.bottom - 1.5 };
+        let k = (2.5 / (inner.bottom - inner.top)).min(0.45);
+        let (top, hairline, bottom) = (pick(RIM_TOP), pick(RIM_HAIRLINE), pick(RIM_HAIRLINE) + pick(RIM_BOTTOM));
+        let stops = [(0.0, white(top)), (k, white(hairline)), (1.0 - k, white(hairline)), (1.0, white(bottom))];
+        if let Ok(brush) = g.gradient((0.0, inner.top), (0.0, inner.bottom), &stops) {
+            g.stroke_round_brush(inner, (radius - 1.5).max(0.0), &brush, 1.0);
+        }
+    }
+
+    /// Small glass (chips, capsules): the colourless 6 % tint and the edge, no blur.
+    unsafe fn draw_glass_chip(&self, g: &Gfx, r: D2D_RECT_F, radius: f32, a: f32) {
+        g.fill_round_gradient(r, radius, rgba(255, 255, 255, (15.0 * a) as u8), rgba(179, 179, 179, (15.0 * a) as u8));
+        self.draw_glass_edge(g, r, radius, a);
+    }
+
+    /// The soft drop shadow under a glass panel, drawn once per size and then reused.
+    unsafe fn draw_panel_shadow(&self, g: &Gfx, r: D2D_RECT_F, radius: f32, tier: Tier) {
+        let s = g.scale();
+        let (offset, blur, alpha) = tier.shadow(self.pal.dark);
+        let (w, h) = ((r.right - r.left) * s, (r.bottom - r.top) * s);
+        let pad = ((blur + offset) * s).ceil() as usize;
+        let key = (w.round() as u32, h.round() as u32, tier == Tier::Menu, self.pal.dark);
+        let mut shadows = self.shadows.borrow_mut();
+        if !shadows.iter().any(|(k, _)| *k == key) {
+            let (pw, ph, pixels) = gfx::shadow_pixels(w, h, radius * s, offset * s, blur * s, alpha, pad);
+            let Ok(bitmap) = g.bitmap(pw, ph, &pixels) else { return };
+            if shadows.len() >= 4 {
+                shadows.remove(0);
+            }
+            shadows.push((key, bitmap));
+        }
+        let Some((_, bitmap)) = shadows.iter().find(|(k, _)| *k == key) else { return };
+        let size = bitmap.GetSize();
+        let place = rect(r.left - pad as f32 / s, r.top - pad as f32 / s, size.width, size.height);
+        g.dc.DrawBitmap(bitmap, Some(&place), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+    }
+
+    /// A raised panel (find bar, overlay cards): a pane of liquid glass in glass mode, plain
+    /// otherwise. The frosting under it is done beforehand by `Gfx::frost`.
+    /// `refract`: bend what lies under its rim (only for cards over the note text).
+    unsafe fn draw_card(&self, g: &Gfx, r: D2D_RECT_F, tier: Tier, radius: f32, refract: bool) {
         let p = self.pal;
         if self.glass() {
-            let top = fade(p.card_bg, 0.72);
-            g.fill_round_gradient(r, radius, Color { r: (top.r + 0.06).min(1.0), g: (top.g + 0.06).min(1.0), b: (top.b + 0.06).min(1.0), ..top }, top);
-            g.stroke_round_gradient(r, radius, self.white(0.34, 0.95), self.white(0.06, 0.30), 1.0);
+            let dark = p.dark;
+            self.draw_panel_shadow(g, r, radius, tier);
+            if refract {
+                let _ = g.refract(r, radius, 8.0, 5.0);
+            }
+            match tier {
+                // A milky wash: enough for the labels to read, thin enough for the note to shimmer through.
+                Tier::Menu => g.fill_round(r, radius, if dark { rgba(0x16, 0x16, 0x1B, MENU_WASH) } else { rgba(0xF6, 0xF7, 0xF9, MENU_WASH) }),
+                // A dialog keeps the clear tint and gets a frost layer over it: white in light, dark in dark.
+                Tier::Modal => {
+                    g.fill_round_gradient(r, radius, rgba(255, 255, 255, 15), rgba(179, 179, 179, 15));
+                    g.fill_round(r, radius, if dark { rgba(0, 0, 0, 77) } else { rgba(255, 255, 255, 112) });
+                }
+            }
+            self.draw_glass_edge(g, r, radius, 1.0);
         } else {
             g.fill_round(r, radius, p.card_bg);
             g.stroke_round(r, radius, p.card_border, 1.0);
@@ -855,8 +1137,7 @@ impl App {
             let (pin, menu) = (self.rect_pin_button(), self.rect_menu_button());
             let (left, right) = (pin.left.min(menu.left), pin.right.max(menu.right));
             let capsule = rect(left - 5.0, pin.top - 2.0, right - left + 10.0, 28.0);
-            g.fill_round_gradient(capsule, 14.0, fade(self.white(0.13, 0.62), a), fade(self.white(0.05, 0.38), a));
-            g.stroke_round_gradient(capsule, 14.0, fade(self.white(0.36, 0.95), a), fade(self.white(0.05, 0.30), a), 1.0);
+            self.draw_glass_chip(g, capsule, 14.0, a);
         }
         if a > 0.01 {
             let tools = [
@@ -864,11 +1145,18 @@ impl App {
                 (Btn::Menu, self.rect_menu_button(), "\u{E713}", self.menu_open),
             ];
             for (button, r, glyph, checked) in tools {
-                let hot = self.hot == Some(button);
-                if hot || checked {
-                    g.fill_round(r, 6.0, fade(p.hover, a));
+                // Interactive glass: the highlight under the pointer fades in and swells a little.
+                let h = ease(self.a_hover[button as usize]);
+                if checked || h > 0.01 {
+                    let (grow, radius, color) = if self.glass() {
+                        (h, (r.bottom - r.top) / 2.0 + h, self.white(0.13, 0.65))
+                    } else {
+                        (0.0, 6.0, p.hover)
+                    };
+                    let spot = D2D_RECT_F { left: r.left - grow, top: r.top - grow, right: r.right + grow, bottom: r.bottom + grow };
+                    g.fill_round(spot, radius, fade(color, a * if checked { 1.0 } else { h }));
                 }
-                let color = if checked { p.accent } else if hot { p.fg } else { p.muted };
+                let color = if checked { p.accent } else if h > 0.5 { p.fg } else { p.muted };
                 g.text(glyph, &self.fonts.icon, r, fade(color, a), DWRITE_TEXT_ALIGNMENT_CENTER);
             }
         }
@@ -882,29 +1170,70 @@ impl App {
             (Btn::Maximize, rgb(0x28, 0xC8, 0x40), rgb(0x1A, 0xAB, 0x29), rgb(0x0B, 0x65, 0x15)),
         ];
         let dimmed = !self.active && !self.lights_hover;
+        let glass = self.glass_brushes.as_ref().filter(|_| self.glass());
+        if glass.is_some() && self.a_merge > 0.0 {
+            self.draw_light_capsule(g, ease(self.a_merge), a);
+        }
         for (i, (button, fill, ring, glyph)) in lights.into_iter().enumerate() {
             let (cx, cy) = Self::light_center(i);
+            // Interactive glass: the light under the pointer brightens and swells a little.
+            let h = if glass.is_some() { ease(self.a_hover[button as usize]) } else { 0.0 };
+            let r = LIGHT_R + 0.8 * h;
             if dimmed {
-                g.fill_circle(cx, cy, 6.0, fade(self.pal.inactive_dot, a));
+                g.fill_circle(cx, cy, r, fade(self.pal.inactive_dot, a));
+            } else {
+                g.fill_circle(cx, cy, r, fade(ring, a));
+                g.fill_circle(cx, cy, r - 0.5, fade(lighten(fill, 0.16 * h), a));
+            }
+            if let Some(brushes) = glass {
+                // A soft glint on the upper half: just enough to read as glass.
+                let glint = &brushes.lights[i];
+                glint.SetOpacity(a);
+                g.fill_ellipse_brush(cx, cy - r * 0.38, r * 0.72, r * 0.52, glint);
+            }
+            if dimmed {
                 continue;
             }
-            g.fill_circle(cx, cy, 6.0, fade(ring, a));
-            g.fill_circle(cx, cy, 5.5, fade(fill, a));
             if self.lights_hover {
                 let glyph = fade(glyph, a);
                 match button {
                     Btn::Close => {
-                        g.line(cx - 2.4, cy - 2.4, cx + 2.4, cy + 2.4, glyph, 1.2);
-                        g.line(cx + 2.4, cy - 2.4, cx - 2.4, cy + 2.4, glyph, 1.2);
+                        g.line(cx - 2.8, cy - 2.8, cx + 2.8, cy + 2.8, glyph, 1.3);
+                        g.line(cx + 2.8, cy - 2.8, cx - 2.8, cy + 2.8, glyph, 1.3);
                     }
-                    Btn::Minimize => g.line(cx - 3.0, cy, cx + 3.0, cy, glyph, 1.2),
+                    Btn::Minimize => g.line(cx - 3.5, cy, cx + 3.5, cy, glyph, 1.3),
                     _ => self.draw_zoom_glyph(g, cx, cy, glyph),
                 }
             }
             if self.pressed == Some(button) {
-                g.fill_circle(cx, cy, 6.0, rgba(0, 0, 0, 51));
+                g.fill_circle(cx, cy, r, rgba(0, 0, 0, 51));
             }
         }
+    }
+
+    /// The glass capsule the traffic lights flow together into. At `t` = 0 it lies hidden under
+    /// the lights; it swells round each of them, then the necks between them fill until one
+    /// capsule remains.
+    unsafe fn draw_light_capsule(&self, g: &Gfx, t: f32, a: f32) {
+        const PAD: f32 = 4.0;
+        let ((left, cy), (right, _)) = (Self::light_center(0), Self::light_center(2));
+        let radius = LIGHT_R + PAD * t;
+        let neck = radius * ((t - 0.25) / 0.75).clamp(0.0, 1.0);
+        let mut shapes: Vec<ID2D1Geometry> = Vec::new();
+        for i in 0..3 {
+            let (cx, _) = Self::light_center(i);
+            let circle = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: radius, radiusY: radius };
+            if let Ok(shape) = g.factory.CreateEllipseGeometry(&circle).and_then(|s| s.cast()) {
+                shapes.push(shape);
+            }
+        }
+        if neck > 0.0 {
+            if let Ok(shape) = g.factory.CreateRectangleGeometry(&rect(left, cy - neck, right - left, neck * 2.0)).and_then(|s| s.cast()) {
+                shapes.push(shape);
+            }
+        }
+        // The chip tier of the glass: clear tint, framed by the glass border.
+        let _ = g.fill_union(&shapes, rgba(255, 255, 255, (15.0 * a * t) as u8), fade(self.glass_border(), a * t));
     }
 
     /// Two small triangles pointing to opposite corners: the zoom symbol.
@@ -912,7 +1241,7 @@ impl App {
         let point = |dx: f32, dy: f32| D2D_POINT_2F { x: cx + dx, y: cy + dy };
         let Ok(geometry) = g.factory.CreatePathGeometry() else { return };
         let Ok(sink) = geometry.Open() else { return };
-        for triangle in [[(-2.4, -2.4), (1.2, -2.4), (-2.4, 1.2)], [(2.4, 2.4), (-1.2, 2.4), (2.4, -1.2)]] {
+        for triangle in [[(-2.8, -2.8), (1.4, -2.8), (-2.8, 1.4)], [(2.8, 2.8), (-1.4, 2.8), (2.8, -1.4)]] {
             sink.BeginFigure(point(triangle[0].0, triangle[0].1), D2D1_FIGURE_BEGIN_FILLED);
             sink.AddLines(&[point(triangle[1].0, triangle[1].1), point(triangle[2].0, triangle[2].1)]);
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
@@ -935,18 +1264,44 @@ impl App {
         }
         let caret = (self.focused && self.caret_on && !self.recording && !self.info_open && self.search.is_none()).then_some(p.accent);
         self.editor.draw(g, TEXT_X, text_top, clip_top, self.view_bottom(), p.fg, fade(p.accent, 0.35), fade(p.accent, 0.16), caret);
+        if self.editor.animating() {
+            SetTimer(self.hwnd, T_ANIM, 15, None);
+        }
         g.dc.PopAxisAlignedClip();
 
-        if let Some((_, _, thumb_top, thumb_h)) = self.scrollbar() {
-            g.fill_round(rect(self.w - 10.0, thumb_top, 6.0, thumb_h), 3.0, p.thumb);
+        if let Some((track_top, track_h, thumb_top, thumb_h)) = self.scrollbar() {
+            if !self.glass() {
+                g.fill_round(rect(self.w - 10.0, thumb_top, 6.0, thumb_h), 3.0, p.thumb);
+            } else if self.a_scrollbar > 0.01 {
+                // An overlay scroller: thin while it only shows the position, wider with a faint
+                // track under the pointer or while dragged.
+                let a = ease(self.a_scrollbar);
+                let wide = self.scrollbar_hover || self.thumb_drag.is_some();
+                let width = if wide { 8.0 } else { 5.0 };
+                if wide {
+                    g.fill_round(rect(self.w - 12.0, track_top, 10.0, track_h), 5.0, fade(p.fg, 0.06 * a));
+                }
+                g.fill_round(rect(self.w - 3.0 - width, thumb_top, width, thumb_h), width / 2.0, fade(p.fg, 0.40 * a));
+            }
         }
         self.draw_search_bar(g);
     }
 
     fn rect_search_bar(&self) -> D2D_RECT_F {
-        let width = 300.0f32.min(self.w - 36.0);
         let replace = self.search.as_ref().is_some_and(|s| s.replace_mode);
-        rect(self.w - 18.0 - width, VIEW_TOP + 4.0, width, if replace { 68.0 } else { 32.0 })
+        let height = if replace { 68.0 } else { 32.0 };
+        if self.glass() {
+            let width = 360.0f32.min(self.w - 36.0);
+            return rect((self.w - width) / 2.0, VIEW_TOP + 2.0, width, height);
+        }
+        let width = 300.0f32.min(self.w - 36.0);
+        rect(self.w - 18.0 - width, VIEW_TOP + 4.0, width, height)
+    }
+
+    /// On glass the one-row find bar is a full capsule; with the replace row it stays a rounded rectangle.
+    fn search_bar_radius(&self) -> f32 {
+        let replace = self.search.as_ref().is_some_and(|s| s.replace_mode);
+        if self.glass() && !replace { 16.0 } else { self.panel_radius(Tier::Menu) }
     }
 
     /// The "replace" and "replace all" buttons in the second row of the find bar.
@@ -963,7 +1318,15 @@ impl App {
         let Some(search) = &self.search else { return };
         let p = self.pal;
         let bar = self.rect_search_bar();
-        self.draw_card(g, bar, if self.glass() { 16.0 } else { 8.0 });
+        let t = ease(self.a_search);
+        if self.glass() {
+            // Frost the note where the bar is right now (it glides down while fading in).
+            let dy = -14.0 * (1.0 - t);
+            let (blur, saturation) = Tier::Menu.frost();
+            let _ = g.frost(D2D_RECT_F { top: bar.top + dy, bottom: bar.bottom + dy, ..bar }, self.search_bar_radius(), blur, saturation, t);
+        }
+        let fading = self.begin_panel(g, bar, t, self.glass());
+        self.draw_card(g, bar, Tier::Menu, self.search_bar_radius(), false);
 
         let count = if search.query.is_empty() {
             String::new()
@@ -997,13 +1360,20 @@ impl App {
         };
         row(bar.top, "\u{E721}", &search.query, tr("Suchen", "Find"), count_width + 14.0, !search.in_replacement);
         if search.replace_mode {
-            g.fill_rect(rect(bar.left + 10.0, bar.top + 33.5, bar.right - bar.left - 20.0, 1.0), p.card_border);
+            // On glass nothing inside the panel paints a surface or line of its own: the rows are
+            // set apart by spacing, the buttons by their colour.
+            if !self.glass() {
+                g.fill_rect(rect(bar.left + 10.0, bar.top + 33.5, bar.right - bar.left - 20.0, 1.0), p.card_border);
+            }
             row(bar.top + 34.0, "\u{E70F}", &search.replacement, tr("Ersetzen durch", "Replace with"), 130.0, search.in_replacement);
             let (one, all) = self.rect_replace_buttons();
             for (button, label) in [(one, tr("Ersetzen", "Replace")), (all, tr("Alle", "All"))] {
-                g.fill_round(button, 6.0, p.hover);
-                g.text(label, &self.fonts.status, button, p.fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+                let color = if self.glass() { p.accent } else { g.fill_round(button, 6.0, p.hover); p.fg };
+                g.text(label, &self.fonts.status, button, color, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
+        }
+        if fading {
+            g.end_fade();
         }
     }
 
@@ -1015,28 +1385,80 @@ impl App {
         }
     }
 
+    /// Starts drawing a panel that is still growing in (`t` < 1), or with `slide` gliding down
+    /// into place; true if `end_fade` must follow.
+    unsafe fn begin_panel(&self, g: &Gfx, r: D2D_RECT_F, t: f32, slide: bool) -> bool {
+        let (scale, dy) = if slide { (1.0, -14.0 * (1.0 - t)) } else { (0.96 + 0.04 * t, 0.0) };
+        t < 1.0 && g.begin_fade(t, scale, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, dy).is_ok()
+    }
+
+    /// A card over the dimmed note; `t` is how far it has faded in.
+    unsafe fn draw_overlay_card(&self, g: &Gfx, cw: f32, ch: f32, t: f32, content: impl FnOnce(D2D_RECT_F)) {
+        // The scrim behind a glass dialog is darker in the dark theme, as in the glass recipe.
+        let scrim = if !self.glass() { 85.0 } else if self.pal.dark { 140.0 } else { 89.0 };
+        // Over the whole window, title bar included, so the frame stays one surface.
+        let corner = if IsZoomed(self.hwnd).as_bool() { 0.0 } else { 8.0 };
+        g.fill_round(rect(0.0, 0.0, self.w, self.h), corner, rgba(0, 0, 0, (scrim * t) as u8));
+        let card = rect((self.w - cw) / 2.0, TITLE_H + (self.h - TITLE_H - ch) / 2.0, cw, ch);
+        if self.glass() {
+            let k = (1.0 - (0.96 + 0.04 * t)) / 2.0;
+            let (dx, dy) = (cw * k, ch * k);
+            let grown = D2D_RECT_F { left: card.left + dx, top: card.top + dy, right: card.right - dx, bottom: card.bottom - dy };
+            let (blur, saturation) = Tier::Modal.frost();
+            let _ = g.frost(grown, Tier::Modal.radius(), blur, saturation, t);
+        }
+        let fading = self.begin_panel(g, card, t, false);
+        // The refraction reads the frame back, which does not work inside a fading layer.
+        self.draw_card(g, card, Tier::Modal, self.panel_radius(Tier::Modal), !fading);
+        content(card);
+        if fading {
+            g.end_fade();
+        }
+    }
+
     unsafe fn draw_info_overlay(&self, g: &Gfx) {
         let p = self.pal;
-        g.fill_rect(rect(0.0, TITLE_H, self.w, self.h - TITLE_H), rgba(0, 0, 0, 0x55));
-        let (cw, ch) = (280.0f32.min(self.w - 24.0), 132.0);
-        let card = rect((self.w - cw) / 2.0, TITLE_H + (self.h - TITLE_H - ch) / 2.0, cw, ch);
-        self.draw_card(g, card, if self.glass() { 18.0 } else { 12.0 });
-        let line = |top: f32| rect(card.left, card.top + top, cw, 22.0);
-        g.text("Scratchpad", &self.fonts.overlay_title, line(20.0), p.fg, DWRITE_TEXT_ALIGNMENT_CENTER);
-        g.text(&format!("Version {VERSION}"), &self.fonts.overlay_hint, line(44.0), p.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
-        g.text("Made by Rick ❤️ Claudecode", &self.fonts.overlay_hint, line(86.0), p.fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+        let cw = 280.0f32.min(self.w - 24.0);
+        // Laid out like an About dialog: icon on top, name, version, credit, one wide OK button.
+        // The button is a cue only: any click or key closes the card, as before.
+        self.draw_overlay_card(g, cw, 224.0, ease(self.a_info), |card| {
+            let line = |top: f32| rect(card.left, card.top + top, cw, 22.0);
+            self.draw_app_icon(g, rect((card.left + card.right) / 2.0 - 28.0, card.top + 20.0, 56.0, 56.0));
+            g.text("Scratchpad", &self.fonts.overlay_title, line(86.0), p.fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+            g.text(&format!("Version {VERSION}"), &self.fonts.overlay_hint, line(108.0), p.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+            g.text("Made by Rick ❤️ Claudecode", &self.fonts.overlay_hint, line(140.0), p.fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+            let button = rect(card.left + 16.0, card.bottom - 44.0, cw - 32.0, 28.0);
+            if self.glass() {
+                g.fill_round(button, 14.0, p.highlight);
+                self.draw_glass_edge(g, button, 14.0, 1.0);
+                g.text("OK", &self.fonts.search, button, rgb(255, 255, 255), DWRITE_TEXT_ALIGNMENT_CENTER);
+            } else {
+                g.fill_round(button, 6.0, p.hover);
+                g.text("OK", &self.fonts.search, button, p.fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        });
+    }
+
+    unsafe fn draw_app_icon(&self, g: &Gfx, r: D2D_RECT_F) {
+        let size = ((r.right - r.left) * g.scale()).round() as u32;
+        let mut icon = self.app_icon.borrow_mut();
+        if icon.as_ref().map(|(s, _)| *s) != Some(size) {
+            *icon = sys::icon_pixels(size as i32).and_then(|pixels| g.bitmap(size as usize, size as usize, &pixels).ok()).map(|b| (size, b));
+        }
+        if let Some((_, bitmap)) = icon.as_ref() {
+            g.dc.DrawBitmap(bitmap, Some(&r), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        }
     }
 
     unsafe fn draw_hotkey_overlay(&self, g: &Gfx) {
         let p = self.pal;
-        g.fill_rect(rect(0.0, TITLE_H, self.w, self.h - TITLE_H), rgba(0, 0, 0, 0x55));
         let (cw, ch) = (300.0f32.min(self.w - 24.0), 104.0);
-        let card = rect((self.w - cw) / 2.0, TITLE_H + (self.h - TITLE_H - ch) / 2.0, cw, ch);
-        self.draw_card(g, card, if self.glass() { 18.0 } else { 12.0 });
-        g.text(tr("Neues Tastenkürzel drücken", "Press the new hotkey"), &self.fonts.overlay_title,
-            rect(card.left, card.top + 14.0, cw, 24.0), p.fg, DWRITE_TEXT_ALIGNMENT_CENTER);
-        g.text(&self.hint, &self.fonts.overlay_hint,
-            rect(card.left + 16.0, card.top + 40.0, cw - 32.0, ch - 50.0), p.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        self.draw_overlay_card(g, cw, ch, ease(self.a_hotkey), |card| {
+            g.text(tr("Neues Tastenkürzel drücken", "Press the new hotkey"), &self.fonts.overlay_title,
+                rect(card.left, card.top + 14.0, cw, 24.0), p.fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+            g.text(&self.hint, &self.fonts.overlay_hint,
+                rect(card.left + 16.0, card.top + 40.0, cw - 32.0, ch - 50.0), p.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        });
     }
 
     // ---------- Editing ----------
@@ -1178,6 +1600,7 @@ impl App {
 
     unsafe fn close_search(&mut self) {
         self.search = None;
+        self.editor.scroll = self.editor.scroll.max(0.0);
         self.editor.highlights.clear();
         self.reset_blink();
         self.invalidate();
@@ -1214,6 +1637,16 @@ impl App {
             }
         }
         self.after_move();
+        if self.glass() && self.search.is_some() {
+            // The floating bar must not cover the hit. Near the top of the note there is nothing
+            // to scroll, so the text then moves down below the bar (scroll above 0) until closed.
+            let (_, y, height) = self.editor.caret_position();
+            let below = self.rect_search_bar().bottom + 6.0;
+            let top = self.text_top() + y - self.editor.scroll;
+            if top < below && top + height > VIEW_TOP {
+                self.editor.scroll -= below - top;
+            }
+        }
     }
 
     unsafe fn search_step(&mut self, forward: bool) {
@@ -1321,8 +1754,10 @@ impl App {
             self.replace_current();
         } else if contains(&replace_all, x, y) {
             self.replace_all();
-        } else if let Some(search) = &mut self.search {
-            search.in_replacement = search.replace_mode && y >= VIEW_TOP + 4.0 + 34.0;
+        } else if self.search.is_some() {
+            let second_row = y >= self.rect_search_bar().top + 34.0;
+            let search = self.search.as_mut().unwrap();
+            search.in_replacement = search.replace_mode && second_row;
             self.reset_blink();
             self.invalidate();
         }
@@ -1571,7 +2006,12 @@ impl App {
             self.edit_search_field(|field| field.push(c));
             return;
         }
+        let (len, caret) = (self.editor.text.len(), self.editor.caret);
         self.editor.type_char(c, self.settings.auto_pairs);
+        // Only a plain letter fades in; a completed bracket pair or a replaced selection does not.
+        if self.editor.text.len() == len + 1 && self.editor.caret == caret + 1 {
+            self.editor.note_typed(caret);
+        }
         self.after_edit();
     }
 
@@ -1707,7 +2147,10 @@ impl App {
     unsafe fn on_mouse_up(&mut self, x: f32, y: f32) {
         let pressed = self.pressed.take();
         self.selecting = false;
-        self.thumb_drag = None;
+        if self.thumb_drag.take().is_some() {
+            self.update_hover(); // the scrollbar may now fade out
+            self.update_chrome();
+        }
         let _ = ReleaseCapture();
         if pressed.is_some() && self.button_at(x, y) == pressed {
             match pressed.unwrap() {
@@ -1827,6 +2270,7 @@ impl App {
                 self.settings.material = MATERIALS[id - ID_MATERIAL].into();
                 self.apply_backdrop();
             }
+            ID_GLASS_COLOR..=216 => self.settings.glass_color = GLASS_COLORS[id - ID_GLASS_COLOR].0.into(),
             ID_TITLE_MODE..=122 => self.settings.title_mode = MODES[id - ID_TITLE_MODE].into(),
             ID_BUTTONS_MODE..=132 => self.settings.buttons_mode = MODES[id - ID_BUTTONS_MODE].into(),
             ID_BUTTON_STYLE..=141 => self.settings.button_style = STYLES[id - ID_BUTTON_STYLE].into(),
@@ -1855,6 +2299,11 @@ impl App {
                 self.apply_font();
             }
             ID_AUTO_PAIRS => self.settings.auto_pairs = !self.settings.auto_pairs,
+            ID_ANIMATED_TYPING => {
+                self.settings.animated_typing = !self.settings.animated_typing;
+                self.editor.animate = self.settings.animated_typing;
+                self.settings.save();
+            }
             ID_FIND => self.open_search(false),
             ID_REPLACE => self.open_search(true),
             ID_AUTO_HIDE => self.settings.auto_hide = !self.settings.auto_hide,
@@ -2049,6 +2498,11 @@ impl App {
                     let _ = InvalidateRect(self.hwnd, Some(&area), false);
                 }
                 T_ANIM => self.tick_animation(),
+                T_SCROLLBAR => {
+                    let _ = KillTimer(self.hwnd, T_SCROLLBAR);
+                    self.scroll_recent = false;
+                    self.update_chrome();
+                }
                 T_SAVED_LABEL => {
                     let _ = KillTimer(self.hwnd, T_SAVED_LABEL);
                     if !self.save_failed {
