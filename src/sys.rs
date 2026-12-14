@@ -4,6 +4,7 @@ use crate::lang::tr;
 use std::ffi::c_void;
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -290,4 +291,17 @@ extern "system" {
 /// Whether Windows itself is shown in German (decides the app's language on first start).
 pub fn system_is_german() -> bool {
     unsafe { GetUserDefaultUILanguage() & 0x3FF == 0x07 }
+}
+
+/// Refresh rate of the screen the window is on, in Hz.
+pub unsafe fn refresh_rate(hwnd: HWND) -> f32 {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+        let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+        if EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool() && mode.dmDisplayFrequency > 1 {
+            return mode.dmDisplayFrequency as f32;
+        }
+    }
+    60.0
 }

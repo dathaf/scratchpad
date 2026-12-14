@@ -22,7 +22,7 @@ pub const BASELINE: f32 = 0.8;
 const HEADING_SCALE: [f32; 6] = [1.5, 1.3, 1.15, 1.0, 1.0, 1.0];
 /// Font size that makes the ** of bold text vanish (DirectWrite does not accept zero).
 const HIDDEN_SIZE: f32 = 0.01;
-/// How long a typed letter takes to fade in (seconds), with animated typing on.
+/// How long a typed letter takes to fade in (seconds), with animated typing on, at `pace` 1.
 const FADE: f32 = 0.16;
 
 /// Consecutive edits of the same kind are merged into one undo step.
@@ -55,11 +55,13 @@ struct Para {
     spans: Vec<Span>,
     /// One bit per span whose syntax characters were visible when the paragraph was last laid out.
     shown: u64,
+    /// A "> quote": gets a bar in the margin. Kept with `height`.
+    quote: bool,
 }
 
 impl Para {
     fn new(start: usize, len: usize) -> Self {
-        Self { start, len, layout: None, height: None, links: Vec::new(), checkbox: None, spans: Vec::new(), shown: 0 }
+        Self { start, len, layout: None, height: None, links: Vec::new(), checkbox: None, spans: Vec::new(), shown: 0, quote: false }
     }
 }
 
@@ -82,18 +84,34 @@ struct Markdown {
     checkbox: Option<(usize, bool)>,
     bold: Vec<(usize, usize)>,
     code: Vec<(usize, usize)>,
-    /// Syntax characters (#, **, `) that are shown dimmed.
+    /// ~~struck through~~
+    strike: Vec<(usize, usize)>,
+    /// The paragraph starts with "> ".
+    quote: bool,
+    /// Syntax characters (#, **, `, ~~, >) that are shown dimmed.
     markers: Vec<(usize, usize)>,
     /// Heading, bold and code with their syntax characters, in the order they were found.
     spans: Vec<Span>,
 }
 
-/// For a paragraph that is a list item ("- text", "* text", "- [ ] task", optionally
-/// indented): where its text starts, and the marker a following item begins with
-/// (a new task always starts unticked).
+/// For a paragraph that is a list item ("- text", "* text", "- [ ] task", "1. text", optionally
+/// indented) or a "> quote": where its text starts, and the marker a following item begins
+/// with (a new task always starts unticked, a numbered item counts on).
 fn list_prefix(text: &[u16]) -> Option<(usize, Vec<u16>)> {
     let at = |i: usize| text.get(i).copied().unwrap_or(0);
     let indent = text.iter().take_while(|&&c| c == 0x20 || c == 9).count();
+    if at(0) == 0x3E && at(1) == 0x20 {
+        return Some((2, vec![0x3E, 0x20]));
+    }
+    // "1. " or "1) "; longer numbers are years and the like, not list items.
+    let digits = text[indent..].iter().take_while(|c| (0x30..=0x39).contains(*c)).count();
+    if (1..=3).contains(&digits) && matches!(at(indent + digits), 0x2E | 0x29) && at(indent + digits + 1) == 0x20 {
+        let number = text[indent..indent + digits].iter().fold(0u32, |n, &c| n * 10 + (c - 0x30) as u32);
+        let mut next = text[..indent].to_vec();
+        next.extend((number + 1).to_string().encode_utf16());
+        next.extend([at(indent + digits), 0x20]);
+        return Some((indent + digits + 2, next));
+    }
     if !matches!(at(indent), 0x2D | 0x2A) || at(indent + 1) != 0x20 {
         return None;
     }
@@ -119,13 +137,14 @@ fn touched(spans: &[Span], start: usize, selection: (usize, usize)) -> u64 {
     bits
 }
 
-/// Recognises "# heading", "- [ ] task", **bold** and `code`. Deliberately no single-asterisk
+/// Recognises "# heading", "> quote", "- [ ] task", **bold**, ~~struck~~ and `code`. Deliberately no single-asterisk
 /// italics: in ordinary notes a lone * is usually something else ("64*64").
 fn parse_markdown(text: &[u16]) -> Markdown {
     const HASH: u16 = 0x23;
     const SPACE: u16 = 0x20;
     const STAR: u16 = 0x2A;
     const TICK: u16 = 0x60;
+    const TILDE: u16 = 0x7E;
     let mut md = Markdown::default();
     let at = |i: usize| text.get(i).copied().unwrap_or(0);
 
@@ -136,6 +155,14 @@ fn parse_markdown(text: &[u16]) -> Markdown {
         // A heading without text keeps its #, otherwise the line would look empty.
         if text.len() > hashes + 1 {
             md.spans.push(Span { from: 0, to: text.len(), open: hashes + 1, close: 0 });
+        }
+    }
+
+    if at(0) == 0x3E && at(1) == SPACE {
+        md.quote = true;
+        md.markers.push((0, 2));
+        if text.len() > 2 {
+            md.spans.push(Span { from: 0, to: text.len(), open: 2, close: 0 });
         }
     }
 
@@ -154,7 +181,7 @@ fn parse_markdown(text: &[u16]) -> Markdown {
         }
     }
 
-    let mut i = if md.heading > 0 { hashes + 1 } else { 0 };
+    let mut i = if md.heading > 0 { hashes + 1 } else if md.quote { 2 } else { 0 };
     while i < text.len() {
         if text[i] == TICK {
             if let Some(end) = (i + 1..text.len()).find(|&j| text[j] == TICK) {
@@ -167,11 +194,12 @@ fn parse_markdown(text: &[u16]) -> Markdown {
                 i = end + 1;
                 continue;
             }
-        } else if text[i] == STAR && at(i + 1) == STAR && at(i + 2) != SPACE && at(i + 2) != STAR && i + 2 < text.len() {
-            // closing ** must directly follow a non-space
-            let close = (i + 3..text.len().saturating_sub(1)).find(|&j| text[j] == STAR && text[j + 1] == STAR && text[j - 1] != SPACE);
+        } else if matches!(text[i], STAR | TILDE) && at(i + 1) == text[i] && at(i + 2) != SPACE && at(i + 2) != text[i] && i + 2 < text.len() {
+            // closing ** or ~~ must directly follow a non-space
+            let mark = text[i];
+            let close = (i + 3..text.len().saturating_sub(1)).find(|&j| text[j] == mark && text[j + 1] == mark && text[j - 1] != SPACE);
             if let Some(end) = close {
-                md.bold.push((i + 2, end));
+                if mark == STAR { &mut md.bold } else { &mut md.strike }.push((i + 2, end));
                 md.markers.push((i, i + 2));
                 md.markers.push((end, end + 2));
                 md.spans.push(Span { from: i, to: end + 2, open: 2, close: 2 });
@@ -219,6 +247,8 @@ pub struct Editor {
     closers: Vec<usize>,
     /// Animated typing: new letters fade in and the caret glides. Off by default.
     pub animate: bool,
+    /// Stretches the typing animation on screens with a low refresh rate (1 = as designed).
+    pub pace: f32,
     /// Letters still fading in: position, when typed, and the colour they end in once read
     /// from the fresh layout (links and dimmed marks keep theirs).
     fresh: Vec<(usize, Instant, Option<Color>)>,
@@ -325,6 +355,34 @@ fn class_of(c: u16) -> CharClass {
     }
 }
 
+/// Compares like a person would: runs of digits by their value, so "9" comes before "10".
+fn natural_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let (mut left, mut right) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (left.peek().copied(), right.peek().copied()) {
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let number = |chars: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut value = 0u128;
+                    while let Some(digit) = chars.peek().and_then(|c| c.to_digit(10)) {
+                        value = value.saturating_mul(10).saturating_add(digit as u128);
+                        chars.next();
+                    }
+                    value
+                };
+                let order = number(&mut left).cmp(&number(&mut right));
+                if order.is_ne() {
+                    return order;
+                }
+            }
+            (Some(x), Some(y)) if x == y => {
+                left.next();
+                right.next();
+            }
+            (x, y) => return x.cmp(&y),
+        }
+    }
+}
+
 fn is_low_surrogate(c: u16) -> bool {
     (0xDC00..=0xDFFF).contains(&c)
 }
@@ -338,7 +396,7 @@ impl Editor {
             paras: Vec::new(), tops: Vec::new(), total_height: 0.0, tops_valid: false,
             desired_x: None, undo: Vec::new(), redo: Vec::new(), last_edit: Edit::None, last_edit_time: Instant::now(),
             link_brush: None, muted_brush: None, line_spacing: 0.0, markdown: true, highlights: Vec::new(),
-            ghost: None, closers: Vec::new(), animate: false, fresh: Vec::new(), fresh_len: 0, caret_shown: None, caret_time: Instant::now(), caret_target: (0.0, 0.0), caret_speed: (0.0, 0.0),
+            ghost: None, closers: Vec::new(), animate: false, pace: 1.0, fresh: Vec::new(), fresh_len: 0, caret_shown: None, caret_time: Instant::now(), caret_target: (0.0, 0.0), caret_speed: (0.0, 0.0),
         };
         editor.rebuild_paragraphs(None);
         editor
@@ -532,7 +590,16 @@ impl Editor {
                         }
                     }
                 }
+                for &(from, to) in &markdown.strike {
+                    let _ = layout.SetStrikethrough(true, range(from, to));
+                }
                 if let Some(muted) = &self.muted_brush {
+                    if markdown.quote {
+                        let _ = layout.SetDrawingEffect(muted, range(0, len));
+                    }
+                    for &(from, to) in &markdown.strike {
+                        let _ = layout.SetDrawingEffect(muted, range(from, to));
+                    }
                     for &(from, to) in &markdown.markers {
                         let _ = layout.SetDrawingEffect(muted, range(from, to));
                     }
@@ -573,6 +640,7 @@ impl Editor {
             para.links = links;
             para.spans = markdown.spans;
             para.shown = shown;
+            para.quote = markdown.quote;
             para.layout = Some(layout);
         }
         self.paras[index].layout.clone().unwrap()
@@ -1113,6 +1181,66 @@ impl Editor {
         })
     }
 
+    /// Sorts the selected lines (ignoring case, numbers by value); lines already in order
+    /// are turned around instead. Needs at least two lines.
+    pub fn sort_lines(&mut self) -> bool {
+        let (first, last) = self.selected_paras();
+        if first == last {
+            return false;
+        }
+        let from = self.paras[first].start;
+        let to = self.paras[last].start + self.paras[last].len;
+        let lines: Vec<&[u16]> = self.paras[first..=last].iter().map(|p| &self.text[p.start..p.start + p.len]).collect();
+        let mut keyed: Vec<(String, &[u16])> = lines.iter().map(|&line| (String::from_utf16_lossy(line).to_lowercase(), line)).collect();
+        keyed.sort_by(|a, b| natural_order(&a.0, &b.0));
+        if keyed.iter().map(|k| k.1).eq(lines.iter().copied()) {
+            keyed.reverse();
+        }
+        let block = keyed.iter().map(|k| k.1).collect::<Vec<_>>().join(&NEWLINE);
+        if block == self.text[from..to] {
+            return false;
+        }
+        self.checkpoint(Edit::Other);
+        self.text.splice(from..to, block.iter().copied());
+        self.changed(Some((from, to - from, block.len())));
+        self.select_range(from, from + block.len());
+        true
+    }
+
+    /// Turns the selection into capitals, or into small letters if it is all capitals already.
+    pub fn toggle_case(&mut self) -> bool {
+        let (start, end) = self.selection();
+        let text = String::from_utf16_lossy(&self.text[start..end]);
+        let upper = text.to_uppercase();
+        let changed = if text == upper { text.to_lowercase() } else { upper };
+        if changed == text {
+            return false;
+        }
+        let units: Vec<u16> = changed.encode_utf16().collect();
+        self.insert(&units, Edit::Other);
+        self.select_range(start, start + units.len());
+        true
+    }
+
+    /// Call after "=" was typed: if it ends a line that closes with a calculation, the result
+    /// is appended as an undo step of its own, so one Ctrl+Z takes just the result away.
+    pub fn calculate(&mut self) -> bool {
+        if self.has_selection() || self.caret == 0 || self.text[self.caret - 1] != 0x3D {
+            return false;
+        }
+        let para = self.para_of(self.caret);
+        let (start, end) = (self.paras[para].start, self.paras[para].start + self.paras[para].len);
+        if self.text[self.caret..end].iter().any(|&c| c != 0x20) {
+            return false;
+        }
+        let line = String::from_utf16_lossy(&self.text[start..self.caret - 1]);
+        let Some(result) = crate::calc::result_for(&line) else { return false };
+        let spaced = if line.ends_with(' ') { " " } else { "" };
+        let inserted: Vec<u16> = format!("{spaced}{result}").encode_utf16().collect();
+        self.insert(&inserted, Edit::Other);
+        true
+    }
+
     pub fn delete_selection(&mut self) -> bool {
         if !self.has_selection() {
             return false;
@@ -1242,7 +1370,7 @@ impl Editor {
         let mut i = 0;
         while i < self.fresh.len() {
             let (at, when, _) = self.fresh[i];
-            if stale || when.elapsed().as_secs_f32() >= FADE {
+            if stale || when.elapsed().as_secs_f32() >= FADE * self.pace {
                 let para = self.para_of(at.min(len));
                 self.paras[para].layout = None;
                 self.fresh.remove(i);
@@ -1255,12 +1383,12 @@ impl Editor {
     /// Where to draw the caret: on its way to the real position with animated typing on.
     fn glide_caret(&mut self, tx: f32, ty: f32) -> (f32, f32) {
         // A long pause since the last frame must not make the first step a jump.
-        let dt = self.caret_time.elapsed().as_secs_f32().min(1.0 / 60.0);
+        let dt = self.caret_time.elapsed().as_secs_f32().min(1.0 / 30.0);
         self.caret_time = Instant::now();
         let shown = match self.caret_shown {
             Some((x, y)) if self.animate && (x - tx).abs() + (y - ty).abs() < 400.0 => {
                 // A stiff, slightly underdamped spring: quick off the mark, a hint of overshoot.
-                let (omega, damping) = (55.0, 0.68);
+                let (omega, damping) = (55.0 / self.pace, 0.68);
                 // One step per frame is too coarse for so stiff a spring and damps away the overshoot.
                 let h = dt / 4.0;
                 let spring = |mut pos: f32, mut speed: f32, target: f32| {
@@ -1368,6 +1496,11 @@ impl Editor {
             let (start, len) = (self.paras[index].start, self.paras[index].len);
             let end = start + len;
 
+            // A quote's bar stands in the margin; bars of neighbouring quote lines join up.
+            if let (true, Some(height), Some(muted)) = (self.paras[index].quote, self.paras[index].height, &self.muted_brush) {
+                g.fill_rect(rect(x - 12.0, top, 3.0, height), muted.GetColor());
+            }
+
             // Search hits that overlap this paragraph (the list is sorted).
             let from = self.highlights.partition_point(|h| h.1 <= start);
             for &(a, b) in self.highlights[from..].iter().take_while(|h| h.0 < end) {
@@ -1399,7 +1532,7 @@ impl Editor {
                     if let Some(clear) = &clear {
                         let _ = layout.SetDrawingEffect(clear, DWRITE_TEXT_RANGE { startPosition: at, length: 1 });
                     }
-                    popping.push((at, (entry.1.elapsed().as_secs_f32() / FADE).min(1.0), base));
+                    popping.push((at, (entry.1.elapsed().as_secs_f32() / (FADE * self.pace)).min(1.0), base));
                 }
             }
             g.brush.SetColor(&text_color);
@@ -1747,5 +1880,81 @@ mod tests {
         e.insert(&[0x7A, 0x7A], Edit::Other); // pasted, not typed
         e.settle_fresh();
         assert!(e.fresh.is_empty());
+    }
+
+    #[test]
+    fn markdown_strikethrough_and_quotes() {
+        let found = md("das ist ~~falsch~~ richtig");
+        assert_eq!(found.strike, vec![(10, 16)]);
+        assert_eq!(found.spans, vec![Span { from: 8, to: 18, open: 2, close: 2 }]);
+        assert_eq!(md("~~ allein und ~5 ~~").strike, vec![]);
+        let quote = md("> ein **Zitat**");
+        assert!(quote.quote);
+        assert_eq!(quote.bold, vec![(8, 13)]);
+        assert_eq!(quote.spans[0], Span { from: 0, to: 15, open: 2, close: 0 });
+        assert!(!md(">kein Zitat").quote);
+        assert!(!md("a > b").quote);
+    }
+
+    #[test]
+    fn numbered_lists_count_on_and_quotes_continue() {
+        let prefix = |text: &str| list_prefix(&text.encode_utf16().collect::<Vec<u16>>()).map(|(content, next)| (content, String::from_utf16_lossy(&next)));
+        assert_eq!(prefix("1. erstens"), Some((3, "2. ".to_string())));
+        assert_eq!(prefix("  9) neun"), Some((5, "  10) ".to_string())));
+        assert_eq!(prefix("2026. ein Jahr"), None);
+        assert_eq!(prefix("1.5 Liter"), None);
+        assert_eq!(prefix("> Zitat"), Some((2, "> ".to_string())));
+        let mut e = editor("1. eins");
+        e.set_caret(7, false);
+        e.enter(true);
+        type_text(&mut e, "zwei");
+        e.enter(true);
+        assert_eq!(e.text_string(), "1. eins\n2. zwei\n3. ");
+        e.enter(true); // an empty item ends the list
+        assert_eq!(e.text_string(), "1. eins\n2. zwei\n");
+    }
+
+    #[test]
+    fn lines_sort_naturally_and_turn_around_when_sorted() {
+        let mut e = editor("Zebra\napfel\n10 Eier\n9 Birnen\nrest");
+        e.select_range(0, 28);
+        assert!(e.sort_lines());
+        assert_eq!(e.text_string(), "9 Birnen\n10 Eier\napfel\nZebra\nrest");
+        assert!(e.sort_lines());
+        assert_eq!(e.text_string(), "Zebra\napfel\n10 Eier\n9 Birnen\nrest");
+        assert!(e.undo() && e.undo());
+        assert_eq!(e.text_string(), "Zebra\napfel\n10 Eier\n9 Birnen\nrest");
+        e.select_range(0, 3);
+        assert!(!e.sort_lines());
+    }
+
+    #[test]
+    fn case_toggles_for_the_selection() {
+        let mut e = editor("ein Straße Wort");
+        e.select_range(4, 10);
+        assert!(e.toggle_case());
+        assert_eq!(e.text_string(), "ein STRASSE Wort");
+        assert_eq!(e.selection(), (4, 11));
+        assert!(e.toggle_case());
+        assert_eq!(e.text_string(), "ein strasse Wort");
+        e.select_range(0, 0);
+        assert!(!e.toggle_case());
+    }
+
+    #[test]
+    fn an_equals_sign_behind_a_sum_appends_the_result() {
+        let mut e = editor("");
+        type_text(&mut e, "Summe: 12*3+4 =");
+        assert!(e.calculate());
+        assert_eq!(e.text_string(), "Summe: 12*3+4 = 40");
+        assert!(e.undo());
+        assert_eq!(e.text_string(), "Summe: 12*3+4 =");
+        let mut e = editor("1+1=\nnext");
+        e.set_caret(4, false);
+        assert!(e.calculate());
+        assert_eq!(e.text_string(), "1+1=2\nnext");
+        let mut e = editor("a = b");
+        e.set_caret(3, false);
+        assert!(!e.calculate()); // not at the end of the line
     }
 }

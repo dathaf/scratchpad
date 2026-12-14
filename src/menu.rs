@@ -11,7 +11,7 @@
 use crate::*;
 
 const WIDTH: f32 = 284.0;
-const ROW_H: f32 = 26.0;
+const ROW_H: f32 = 24.0;
 const SEPARATOR_H: f32 = 11.0;
 const PADDING: f32 = 5.0;
 /// Transparent margin around the card that holds its shadow.
@@ -29,6 +29,8 @@ pub enum Which {
     Edit,
     /// Right click on the notification-area icon.
     Tray,
+    /// The daily copies of the note, opened from the settings menu.
+    Backups,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -106,14 +108,31 @@ impl App {
                     separator(),
                     item(Kind::Action, tr("Alles auswählen", "Select all"), tr("Strg + A", "Ctrl + A"), ID_SELECT_ALL),
                     item(Kind::Action, if selection { tr("Auswahl duplizieren", "Duplicate selection") } else { tr("Zeile duplizieren", "Duplicate line") }, tr("Strg + D", "Ctrl + D"), ID_DUPLICATE),
+                    separator(),
+                    item(Kind::Action, tr("Datum und Uhrzeit einfügen", "Insert date and time"), "F5", ID_INSERT_DATE),
+                    MenuItem { enabled: selection, ..item(Kind::Action, tr("Zeilen sortieren", "Sort lines"), "F9", ID_SORT) },
+                    MenuItem { enabled: selection, ..item(Kind::Action, tr("GROSS / klein", "UPPER / lower"), tr("Strg + Umschalt + U", "Ctrl + Shift + U"), ID_CASE) },
                 ]
             }
             Which::Tray => vec![
                 item(Kind::Action, tr("Scratchpad öffnen", "Open Scratchpad"), self.hotkey_text(), ID_OPEN),
+                item(Kind::Action, tr("Fenster zurücksetzen", "Reset window"), "", ID_RESET_WINDOW),
                 check(tr("Mit Windows starten", "Start with Windows"), ID_AUTOSTART, sys::autostart_enabled()),
                 separator(),
                 item(Kind::Action, tr("Beenden", "Quit"), "", ID_QUIT),
             ],
+            Which::Backups => {
+                // One row per daily copy; a copy holds the note as it was before that day's first change.
+                let mut items: Vec<MenuItem> = settings::daily_backups(&self.note_path).iter().enumerate().map(|(index, (day, _))| {
+                    let parts: Vec<&str> = day.split('-').collect();
+                    let date = if english() || parts.len() != 3 { day.clone() } else { format!("{}.{}.{}", parts[2], parts[1], parts[0]) };
+                    item(Kind::Action, tr("Stand vor dem", "As it was before"), date, ID_BACKUP + index)
+                }).collect();
+                if items.is_empty() {
+                    items.push(MenuItem { enabled: false, ..item(Kind::Action, tr("Noch keine Sicherungen", "No backups yet"), "", 0) });
+                }
+                items
+            }
             Which::Main => {
                 let mode = |m: &str| [tr("Immer", "Always"), tr("Bei Maus", "On hover"), tr("Nie", "Never")][position(&MODES, m)];
                 let folder = match &s.note_folder {
@@ -142,6 +161,7 @@ impl App {
                     check(tr("Markdown-Formatierung", "Markdown styling"), ID_MARKDOWN, s.markdown),
                     check(tr("Klammern automatisch schließen", "Close brackets automatically"), ID_AUTO_PAIRS, s.auto_pairs),
                     check(tr("Animiertes Schreiben", "Animated typing"), ID_ANIMATED_TYPING, s.animated_typing),
+                    check(tr("Rechnen mit =", "Calculate with ="), ID_CALCULATE, s.calculate),
                     separator(),
                     item(Kind::Action, tr("Suchen …", "Find …"), tr("Strg + F", "Ctrl + F"), ID_FIND),
                     item(Kind::Action, tr("Ersetzen …", "Replace …"), tr("Strg + H", "Ctrl + H"), ID_REPLACE),
@@ -151,11 +171,13 @@ impl App {
                 if s.note_folder.is_some() {
                     items.push(item(Kind::Action, tr("Standardordner verwenden", "Use default folder"), "", ID_FOLDER_DEFAULT));
                 }
+                items.push(item(Kind::Action, tr("Sicherung zurückholen …", "Restore a backup …"), "", ID_RESTORE));
                 let hotkey = format!("{}{}", self.hotkey_text(), if self.hotkey_ok { "" } else { tr(" (belegt)", " (in use)") });
                 items.extend([
                     item(Kind::Action, tr("Tastenkürzel ändern …", "Change hotkey …"), hotkey, ID_HOTKEY),
                     check(tr("Automatisch ausblenden", "Hide automatically"), ID_AUTO_HIDE, s.auto_hide),
                     check(tr("Mit Windows starten", "Start with Windows"), ID_AUTOSTART, sys::autostart_enabled()),
+                    item(Kind::Action, tr("Fenster zurücksetzen", "Reset window"), "", ID_RESET_WINDOW),
                     separator(),
                     item(Kind::Cycle, tr("Sprache", "Language"), ["Deutsch", "English"][position(&LANGUAGES, &s.language)], ID_CYCLE_LANGUAGE),
                     separator(),
@@ -197,7 +219,7 @@ impl App {
         let _ = GetCursorPos(&mut cursor);
         let button = self.rect_menu_button();
         let mut anchor = match which {
-            Which::Main => {
+            Which::Main | Which::Backups => {
                 let x = if self.dots_style() { button.right } else { button.left + WIDTH };
                 let mut point = POINT { x: (x * self.scale()).round() as i32, y: ((button.bottom + 4.0) * self.scale()).round() as i32 };
                 let _ = ClientToScreen(self.hwnd, &mut point);
@@ -226,7 +248,7 @@ impl App {
         let px = |dip: f32| (dip * dpi / 96.0).round() as i32;
         let (width, height, shadow) = (px(WIDTH + margin * 2.0), px(menu_height(&items) + margin * 2.0), px(margin));
         match which {
-            Which::Main => {}
+            Which::Main | Which::Backups => {}
             Which::Edit => anchor.x += width - shadow * 2, // card's left edge at the pointer
             Which::Tray => anchor.y -= height - shadow * 2, // card's bottom-right corner at the pointer
         }
@@ -236,7 +258,7 @@ impl App {
 
         let Ok(gfx) = Gfx::new(prepared, self.menu_hwnd, width as u32, height as u32, dpi) else { return };
         self.menu = Some(Menu { which, items, hover: None, gfx, origin: POINT { x, y }, margin, dpi, dragging: false, on_more: false });
-        self.menu_open = which == Which::Main; // keeps the title bar visible while its menu is open
+        self.menu_open = matches!(which, Which::Main | Which::Backups); // keeps the title bar visible while its menu is open
         self.draw_menu();
         if takes_focus {
             let _ = ShowWindow(self.menu_hwnd, SW_SHOW);
@@ -270,7 +292,7 @@ impl App {
         let card = rect(margin, margin, WIDTH, height);
         if margin == 0.0 {
             // Glass, menu tier: a wash of the menu surface over the system's heavy blur, and the glass edge.
-            g.dc.Clear(Some(&if p.dark { rgba(0x16, 0x16, 0x1B, MENU_WASH) } else { rgba(0xF6, 0xF7, 0xF9, MENU_WASH) }));
+            g.dc.Clear(Some(&if p.dark { rgba(0x16, 0x16, 0x1B, MENU_WASH.0) } else { rgba(0xF6, 0xF7, 0xF9, MENU_WASH.1) }));
             self.draw_glass_edge(g, rect(0.0, 0.0, WIDTH, height), 8.0, 1.0);
         } else {
             // Soft shadow: a few stacked, growing, nearly transparent rounded rectangles.
@@ -284,7 +306,7 @@ impl App {
 
         // On glass the separators are quiet inset hairlines and the hovered row a rounder pill.
         let glass = margin == 0.0;
-        let (rule_inset, rule, pill) = if glass { (16.0, fade(p.fg, 0.10), 7.0) } else { (12.0, p.card_border, 5.0) };
+        let (rule_inset, rule, pill) = if glass { (16.0, fade(p.fg, if p.dark { 0.16 } else { 0.10 }), 7.0) } else { (12.0, p.card_border, 5.0) };
         let mut y = card.top + PADDING;
         for (index, item) in menu.items.iter().enumerate() {
             if item.kind == Kind::Separator {

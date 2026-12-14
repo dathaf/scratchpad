@@ -17,7 +17,8 @@ about 9 MB of memory.
 - **One note that saves itself.** Half a second after you stop typing, the note is on disk.
 - **A global hotkey** (default `Alt` + `X`) brings the window up from anywhere; `Esc` puts it away.
   The app keeps running in the notification area.
-- **Light Markdown**: headings, **bold**, `code`, checklists you can tick, links you can open.
+- **Light Markdown**: headings, **bold**, struck-through text, `code`, quotes, numbered lists,
+  checklists you can tick, links you can open.
   The syntax characters hide while the caret is somewhere else, so the note reads like a document.
 - **Search and replace**, undo and redo, any installed font ("⋯" next to the font opens the
   system's font list), adjustable size and line spacing.
@@ -26,13 +27,16 @@ about 9 MB of memory.
 - **Liquid glass**: a curved glass rim with a colour of your choice; the menu, the find bar (a
   floating capsule) and the About dialog are frosted glass too, and the scrollbar only shows
   while you scroll.
-- **Animated typing** (optional): new letters fade in and the caret glides to its place.
+- **Animated typing** (optional): new letters fade in and the caret glides to its place. It is drawn
+  in step with the screen's refresh rate and lasts a little longer on slower screens.
 - **Title bar your way**: round buttons on the left or symbols on the right, shown always, on
   hover or never.
 - **Brackets that close themselves**: after `(`, `[`, `{`, `<` or `"` the partner shows dimmed
   and becomes text as soon as you type inside. Can be switched off.
-- **Line tools**: duplicate, move, delete and indent whole lines from the keyboard.
-- **Daily backups**: the first save of a day keeps yesterday's note; the last 10 days stay.
+- **Line tools**: duplicate, move, delete, indent and sort whole lines from the keyboard.
+- **A little calculator**: type `=` behind `12*3+4` and the result appears.
+- **Daily backups**: the first save of a day keeps yesterday's note; the last 10 days stay and
+  can be brought back from the menu.
 - **German or English** interface.
 
 | Light | Menu |
@@ -71,6 +75,10 @@ problem is described in [SECURITY.md](SECURITY.md).
 | `Alt` + `↑` / `↓` | Move the line (or the selected lines) up / down |
 | `Ctrl` + `Shift` + `K` | Delete the line (or the selected lines) |
 | `Tab` / `Shift` + `Tab` | With several lines selected: indent / outdent them |
+| `F9` | Sort the selected lines; again: turn them around |
+| `Ctrl` + `Shift` + `U` | Selection in capitals / in small letters |
+| `F5` | Insert date and time |
+| `=` at the end of a line | Add the result of the calculation in front of it |
 | `Ctrl` + `B` | Make the selection bold |
 | `Ctrl` + `Enter` | Tick or untick the checklist item in the caret's line |
 | `Ctrl` + click | Open the link under the pointer |
@@ -85,9 +93,12 @@ problem is described in [SECURITY.md](SECURITY.md).
 |---|---|
 | `# Title` … `###### Title` | A heading, level 1 to 6 |
 | `**text**` | Bold text |
+| `~~text~~` | Struck-through text |
 | `` `text` `` | Code, in the accent colour |
+| `> text` | A quote: dimmed, with a bar in the margin |
 | `- [ ] task` | A checklist item; `- [x] task` is done and struck through |
 | `- item` or `* item` | A list item; `Enter` continues the list |
+| `1. item` | A numbered item; `Enter` continues with `2. ` |
 | `https://…` or `www.…` | A link |
 
 There are deliberately no single-asterisk italics: in everyday notes a lone `*` usually means
@@ -102,7 +113,10 @@ The note is a plain text file; any editor can open it.
   If another computer changes the file, it is reloaded when the window is activated; if that
   collides with local changes, the other version is kept as `scratch (backup …).txt`.
 - **Backups:** `Backups\scratch YYYY-MM-DD.txt` next to the note, one per day on which the note
-  changed, holding the state from before that day's first change.
+  changed, holding the state from before that day's first change. "Restore a backup …" in the
+  menu brings one back.
+- **Lost the window?** "Reset window" in the menu (also on the notification-area icon) puts it
+  back to its first size in the middle of the main screen.
 
 ## Performance
 
@@ -125,6 +139,7 @@ paragraphs are drawn.
 - **Windows 11 only.** The backdrops need 22H2 or newer; other systems are not supported.
 - **One note.** No tabs, no folders, no sync of its own (a synced folder does that job).
 - **Light Markdown only.** No italics, tables or images; the note stays a plain text file.
+- **The calculator is small.** `+ - * / ^` and brackets; no functions, units or percentages.
 - **"Liquid" relies on an undocumented Windows function** for the blur behind the window.
   A Windows update can change or remove it; Acrylic and Mica use the official interface.
 
@@ -155,6 +170,7 @@ empty folder: a test copy then runs beside the real app without touching the rea
 |---|---|
 | `src/main.rs` | Window, title bar, search, tray icon, hotkeys, running in the background |
 | `src/menu.rs` | The settings menu (the app's own, self-drawn popup window) |
+| `src/calc.rs` | The arithmetic behind "type `=` to get the result" |
 | `src/editor.rs` | Text field: caret, selection, undo, wrapping, scrolling, Markdown (on DirectWrite) |
 | `src/gfx.rs` | Drawing surface: Direct2D into a memory buffer with transparency |
 | `src/settings.rs` | Settings, the note file and its backups |

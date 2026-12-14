@@ -39,6 +39,8 @@ pub struct Settings {
     pub auto_pairs: bool,
     /// Typed letters fade in and the caret glides after them.
     pub animated_typing: bool,
+    /// "=" behind a calculation at the end of a line appends the result.
+    pub calculate: bool,
     pub language: String, // German | English
     /// Tint of the Liquid glass: None | Blue | Teal | Violet | Pink | Amber | Green.
     pub glass_color: String,
@@ -66,6 +68,7 @@ impl Default for Settings {
             markdown: true,
             auto_pairs: true,
             animated_typing: false,
+            calculate: true,
             language: if crate::sys::system_is_german() { "German" } else { "English" }.into(),
             glass_color: "Blue".into(),
         }
@@ -136,6 +139,24 @@ pub fn backup_note(path: &Path, stamp: &str) {
     if path.exists() {
         let _ = std::fs::copy(path, path.with_file_name(format!("scratch (backup {stamp}).txt")));
     }
+}
+
+/// The daily copies next to the note, newest first, each with its day (YYYY-MM-DD).
+pub fn daily_backups(path: &Path) -> Vec<(String, PathBuf)> {
+    let Some(parent) = path.parent() else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(parent.join("Backups")) else { return Vec::new() };
+    let mut copies: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.path();
+            let day = file.file_name()?.to_str()?.strip_prefix("scratch ")?.strip_suffix(".txt")?.to_string();
+            Some((day, file))
+        })
+        .collect();
+    copies.sort();
+    copies.reverse();
+    copies.truncate(DAILY_BACKUPS);
+    copies
 }
 
 /// How many daily copies of the note are kept.

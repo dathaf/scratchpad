@@ -3,6 +3,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod calc;
 mod editor;
 mod gfx;
 mod lang;
@@ -13,6 +14,8 @@ mod sys;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::core::*;
@@ -56,7 +59,6 @@ const MIN_H: f32 = 220.0;
 
 const T_SAVE: usize = 1;
 const T_BLINK: usize = 2;
-const T_ANIM: usize = 3;
 const T_SAVED_LABEL: usize = 4;
 const T_SCROLLBAR: usize = 5;
 
@@ -64,6 +66,37 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOW_REQUEST: u32 = WM_APP + 2;
 const WM_LATE_INIT: u32 = WM_APP + 3;
+/// The screen has shown a frame and an animation is running: draw the next one.
+const WM_FRAME: u32 = WM_APP + 4;
+
+/// Animations are drawn in step with the screen: a helper thread waits for each composed frame
+/// and asks for the next one, only while something moves.
+static FRAMES_WANTED: AtomicBool = AtomicBool::new(false);
+static FRAME_QUEUED: AtomicBool = AtomicBool::new(false);
+static FRAME_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
+
+fn request_frames(hwnd: HWND) {
+    if FRAMES_WANTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let window = hwnd.0 as usize;
+    FRAME_THREAD.get_or_init(|| {
+        std::thread::spawn(move || loop {
+            while !FRAMES_WANTED.load(Ordering::Relaxed) {
+                std::thread::park();
+            }
+            unsafe {
+                if DwmFlush().is_err() {
+                    windows::Win32::System::Threading::Sleep(15);
+                }
+                // Never more than one frame in the queue, so a slow paint cannot pile them up.
+                if !FRAME_QUEUED.swap(true, Ordering::Relaxed) {
+                    let _ = PostMessageW(HWND(window as *mut c_void), WM_FRAME, WPARAM(0), LPARAM(0));
+                }
+            }
+        }).thread().clone()
+    }).unpark();
+}
 
 // Menu command ids.
 const ID_THEME: usize = 100; // +0 Auto, +1 Light, +2 Dark
@@ -79,6 +112,9 @@ const ID_COPY: usize = 161;
 const ID_PASTE: usize = 162;
 const ID_SELECT_ALL: usize = 163;
 const ID_DUPLICATE: usize = 164;
+const ID_INSERT_DATE: usize = 165;
+const ID_SORT: usize = 166;
+const ID_CASE: usize = 167;
 const ID_OPEN: usize = 170;
 const ID_LANGUAGE: usize = 180; // +0 German, +1 English
 
@@ -112,10 +148,14 @@ const ID_AUTO_PAIRS: usize = 198;
 const ID_ANIMATED_TYPING: usize = 199;
 const ID_GLASS_COLOR: usize = 210; // +0 None … +6 Green, as in GLASS_COLORS
 const ID_CYCLE_GLASS_COLOR: usize = 220;
+const ID_CALCULATE: usize = 221;
+const ID_RESTORE: usize = 222;
+const ID_RESET_WINDOW: usize = 223;
+const ID_BACKUP: usize = 230; // +0 … +9: the daily copies, newest first
 const MENU_CLASS: PCWSTR = w!("ScratchpadMenu");
 /// Shown in the Info card; the "p" stands for performance. Cargo.toml carries the same
 /// number without the letter (2.1.0), because Cargo does not accept a suffix like this.
-const VERSION: &str = "2.2p";
+const VERSION: &str = "2.3p";
 
 const THEMES: [&str; 3] = ["Auto", "Light", "Dark"];
 const MATERIALS: [&str; 3] = ["Acrylic", "Mica", "Glass"];
@@ -159,15 +199,17 @@ impl Tier {
     }
 }
 
-const MENU_WASH: u8 = 110;
+/// Opacity of the menu surface over the blur, (dark, light).
+const MENU_WASH: (u8, u8) = (110, 140);
 
 /// Panel size in pixels, tier and dark theme: what a cached shadow was drawn for.
 type ShadowKey = (u32, u32, bool, bool);
 /// Edge highlights shared by every glass tier, (dark, light): the top inset line, the
-/// hairline all round, the extra light at the bottom. Only a hint of inner light at the top.
-const RIM_TOP: (f32, f32) = (0.24, 0.32);
-const RIM_HAIRLINE: (f32, f32) = (0.10, 0.12);
-const RIM_BOTTOM: (f32, f32) = (0.06, 0.06);
+/// hairline all round, the extra light at the bottom. The light sits at top and bottom and the
+/// sides stay almost bare.
+const RIM_TOP: (f32, f32) = (0.27, 0.40);
+const RIM_HAIRLINE: (f32, f32) = (0.04, 0.05);
+const RIM_BOTTOM: (f32, f32) = (0.23, 0.30);
 /// Radius of the round window buttons.
 const LIGHT_R: f32 = 7.0;
 
@@ -198,6 +240,9 @@ enum Cmd {
     SetRect(RECT),
     TrayMenu,
     EditMenu,
+    BackupMenu,
+    /// Back to the size and place of a first start.
+    ResetWindow,
     Exit,
     OpenUrl(String),
     PickFolder,
@@ -227,6 +272,16 @@ fn lower(c: u16) -> u16 {
             (lowered.next().is_none() && (first as u32) < 0x1_0000).then_some(first as u16)
         })
         .unwrap_or(c)
+}
+
+/// Date and time as they are inserted into the note with F5.
+fn date_time() -> String {
+    let t = unsafe { GetLocalTime() };
+    if english() {
+        format!("{:04}-{:02}-{:02} {:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute)
+    } else {
+        format!("{:02}.{:02}.{:04} {:02}:{:02}", t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute)
+    }
 }
 
 fn timestamp() -> String {
@@ -296,6 +351,8 @@ struct Fonts {
     icon_small: IDWriteTextFormat,
     overlay_title: IDWriteTextFormat,
     overlay_hint: IDWriteTextFormat,
+    about_name: IDWriteTextFormat,
+    about_version: IDWriteTextFormat,
     placeholder: IDWriteTextFormat,
     search: IDWriteTextFormat,
     /// Installed fonts offered in the menu.
@@ -320,6 +377,8 @@ impl Fonts {
             icon_small: make(&icons, 10.0, DWRITE_FONT_WEIGHT_NORMAL),
             overlay_title: make(&ui, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
             overlay_hint: make(&ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL),
+            about_name: make(&display, 15.0, DWRITE_FONT_WEIGHT_BOLD),
+            about_version: make(&ui, 13.0, DWRITE_FONT_WEIGHT_NORMAL),
             placeholder: make(&mono_family, font_size, DWRITE_FONT_WEIGHT_NORMAL),
             choices: Self::installed(&dwrite, &FONT_CHOICES),
             mono_family,
@@ -412,6 +471,8 @@ struct App {
     a_hotkey: f32,
     /// Glass only: the thin scrollbar shows while scrolling, hovered or dragged, then fades.
     a_scrollbar: f32,
+    /// When the last animation frame was computed.
+    frame_time: Instant,
     scrollbar_hover: bool,
     scroll_recent: bool,
     scroll_seen: f32,
@@ -541,6 +602,7 @@ impl App {
             a_info: 0.0,
             a_hotkey: 0.0,
             a_scrollbar: 0.0,
+            frame_time: Instant::now(),
             scrollbar_hover: false,
             scroll_recent: false,
             scroll_seen: 0.0,
@@ -656,11 +718,11 @@ impl App {
     }
 
     fn light_center(index: usize) -> (f32, f32) {
-        (21.0 + 22.0 * index as f32, TITLE_H / 2.0)
+        (20.0 + 23.0 * index as f32, TITLE_H / 2.0)
     }
 
     fn rect_lights(&self) -> D2D_RECT_F {
-        rect(10.0, 9.0, 66.0, 22.0)
+        rect(9.0, 9.0, 68.0, 22.0)
     }
 
     fn button_at(&self, x: f32, y: f32) -> Option<Btn> {
@@ -769,7 +831,7 @@ impl App {
     }
 
     unsafe fn update_chrome(&mut self) {
-        SetTimer(self.hwnd, T_ANIM, 15, None);
+        request_frames(self.hwnd);
         self.invalidate();
     }
 
@@ -792,22 +854,32 @@ impl App {
         hover == self.a_hover && merge == self.a_merge && panels == [self.a_search, self.a_info, self.a_hotkey, self.a_scrollbar]
     }
 
+    /// Animated typing lasts longer on a slow screen, so it gets enough frames to be seen:
+    /// as designed at 240 Hz and above, about 1.7 times as long at 60 Hz.
+    unsafe fn update_pace(&mut self) {
+        let hz = std::env::var("SCRATCHPAD_HZ").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| sys::refresh_rate(self.hwnd));
+        self.editor.pace = (240.0 / hz).powf(0.4).clamp(1.0, 1.8);
+    }
+
     unsafe fn tick_animation(&mut self) {
+        // Milliseconds since the last frame; after a pause the first step is an ordinary one.
+        let dt = (self.frame_time.elapsed().as_secs_f32() * 1000.0).min(34.0);
+        self.frame_time = Instant::now();
         let targets = self.chrome_targets();
-        let chrome = 15.0 / 140.0;
+        let chrome = dt / 140.0;
         let mut done = [approach(&mut self.a_title, targets.0, chrome), approach(&mut self.a_buttons, targets.1, chrome),
             approach(&mut self.a_tools, targets.2, chrome)].iter().all(|d| *d);
         let (hover, merge, panels) = self.effect_targets();
         for (value, target) in self.a_hover.iter_mut().zip(hover) {
-            done &= approach(value, target, 15.0 / 120.0);
+            done &= approach(value, target, dt / 120.0);
         }
-        done &= approach(&mut self.a_merge, merge, 15.0 / 180.0);
+        done &= approach(&mut self.a_merge, merge, dt / 180.0);
         for (value, target) in [&mut self.a_search, &mut self.a_info, &mut self.a_hotkey, &mut self.a_scrollbar].into_iter().zip(panels) {
-            done &= approach(value, target, 15.0 / 150.0);
+            done &= approach(value, target, dt / 150.0);
         }
         done &= !self.editor.animating();
         if done {
-            let _ = KillTimer(self.hwnd, T_ANIM);
+            FRAMES_WANTED.store(false, Ordering::Relaxed);
         }
         self.invalidate();
     }
@@ -895,7 +967,7 @@ impl App {
             SetTimer(self.hwnd, T_SCROLLBAR, 1000, None);
         }
         if !self.effects_settled() {
-            SetTimer(self.hwnd, T_ANIM, 15, None);
+            request_frames(self.hwnd);
         }
         let g = self.gfx.take().unwrap();
         g.dc.BeginDraw();
@@ -983,20 +1055,22 @@ impl App {
             return;
         }
         let white = |a: f32| Color { r: 1.0, g: 1.0, b: 1.0, a };
-        let (top, bottom) = if self.pal.dark { (0.20, 0.07) } else { (0.62, 0.26) };
+        // Dark: one even line on all four sides.
+        let (top, bottom) = if self.pal.dark { (0.10, 0.10) } else { (0.62, 0.26) };
         let make = || -> Result<GlassBrushes> {
             let rim = g.gradient((0.0, 0.0), (0.0, self.h), &[(0.0, white(top)), (0.3, white(bottom)), (1.0, white(bottom))])?;
             let mut lights = Vec::new();
             for i in 0..3 {
                 let (_, cy) = Self::light_center(i);
-                lights.push(g.gradient((0.0, cy - LIGHT_R), (0.0, cy + 1.0), &[(0.0, white(0.32)), (1.0, white(0.0))])?);
+                // The discs get a little lighter towards the bottom.
+                lights.push(g.gradient((0.0, cy - 1.0), (0.0, cy + LIGHT_R), &[(0.0, white(0.0)), (1.0, white(if self.pal.dark { 0.12 } else { 0.21 }))])?);
             }
             Ok(GlassBrushes { key, rim, lights })
         };
         self.glass_brushes = make().ok();
     }
 
-    /// The rim of the glass: a fine line, a little brighter at the top where the light falls in.
+    /// The rim of the glass: a fine line, in the light theme brighter at the top where the light falls in.
     unsafe fn draw_glass_rim(&self, g: &Gfx) {
         // Flush with the window edge and with the same 8-DIP corner radius Windows 11 uses, so
         // there is no gap between it and a window border Windows may draw around it.
@@ -1083,7 +1157,7 @@ impl App {
             }
             match tier {
                 // A milky wash: enough for the labels to read, thin enough for the note to shimmer through.
-                Tier::Menu => g.fill_round(r, radius, if dark { rgba(0x16, 0x16, 0x1B, MENU_WASH) } else { rgba(0xF6, 0xF7, 0xF9, MENU_WASH) }),
+                Tier::Menu => g.fill_round(r, radius, if dark { rgba(0x16, 0x16, 0x1B, MENU_WASH.0) } else { rgba(0xF6, 0xF7, 0xF9, MENU_WASH.1) }),
                 // A dialog keeps the clear tint and gets a frost layer over it: white in light, dark in dark.
                 Tier::Modal => {
                     g.fill_round_gradient(r, radius, rgba(255, 255, 255, 15), rgba(179, 179, 179, 15));
@@ -1102,10 +1176,17 @@ impl App {
         let dots = self.dots_style();
 
         if self.settings.title_mode != "Never" && self.a_title > 0.01 {
-            let color = fade(p.fg, self.a_title * if self.active { 0.85 } else { 0.45 });
-            // Centred in both button styles.
-            let line = rect(0.0, 0.0, self.w, self.title_center_y() * 2.0);
-            g.text("Scratchpad", &self.fonts.title, line, color, DWRITE_TEXT_ALIGNMENT_CENTER);
+            let height = self.title_center_y() * 2.0;
+            if self.glass() && dots {
+                // On glass with round buttons the title sits beside them, quieter than the note.
+                let color = fade(p.fg, self.a_title * if self.active { if p.dark { 0.61 } else { 0.73 } } else { 0.38 });
+                let left = Self::light_center(2).0 + LIGHT_R + 15.5;
+                let line = rect(left, 0.0, (self.rect_pin_button().left.min(self.rect_menu_button().left) - 12.0 - left).max(0.0), height);
+                g.text("Scratchpad", &self.fonts.title, line, color, DWRITE_TEXT_ALIGNMENT_LEADING);
+            } else {
+                let color = fade(p.fg, self.a_title * if self.active { 0.85 } else { 0.45 });
+                g.text("Scratchpad", &self.fonts.title, rect(0.0, 0.0, self.w, height), color, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
         }
 
         let a = self.a_buttons;
@@ -1171,6 +1252,8 @@ impl App {
         ];
         let dimmed = !self.active && !self.lights_hover;
         let glass = self.glass_brushes.as_ref().filter(|_| self.glass());
+        // On glass the lights are flat discs without the darker ring.
+        let flat = if self.pal.dark { [rgb(247, 87, 78), rgb(251, 179, 0), rgb(40, 190, 0)] } else { [rgb(252, 112, 101), rgb(253, 189, 46), rgb(106, 208, 58)] };
         if glass.is_some() && self.a_merge > 0.0 {
             self.draw_light_capsule(g, ease(self.a_merge), a);
         }
@@ -1182,14 +1265,17 @@ impl App {
             if dimmed {
                 g.fill_circle(cx, cy, r, fade(self.pal.inactive_dot, a));
             } else {
-                g.fill_circle(cx, cy, r, fade(ring, a));
-                g.fill_circle(cx, cy, r - 0.5, fade(lighten(fill, 0.16 * h), a));
+                if glass.is_some() {
+                    g.fill_circle(cx, cy, r, fade(lighten(flat[i], 0.16 * h), a));
+                } else {
+                    g.fill_circle(cx, cy, r, fade(ring, a));
+                    g.fill_circle(cx, cy, r - 0.5, fade(lighten(fill, 0.16 * h), a));
+                }
             }
             if let Some(brushes) = glass {
-                // A soft glint on the upper half: just enough to read as glass.
                 let glint = &brushes.lights[i];
                 glint.SetOpacity(a);
-                g.fill_ellipse_brush(cx, cy - r * 0.38, r * 0.72, r * 0.52, glint);
+                g.fill_ellipse_brush(cx, cy + r * 0.3, r * 0.86, r * 0.7, glint);
             }
             if dimmed {
                 continue;
@@ -1265,7 +1351,7 @@ impl App {
         let caret = (self.focused && self.caret_on && !self.recording && !self.info_open && self.search.is_none()).then_some(p.accent);
         self.editor.draw(g, TEXT_X, text_top, clip_top, self.view_bottom(), p.fg, fade(p.accent, 0.35), fade(p.accent, 0.16), caret);
         if self.editor.animating() {
-            SetTimer(self.hwnd, T_ANIM, 15, None);
+            request_frames(self.hwnd);
         }
         g.dc.PopAxisAlignedClip();
 
@@ -1418,17 +1504,20 @@ impl App {
 
     unsafe fn draw_info_overlay(&self, g: &Gfx) {
         let p = self.pal;
-        let cw = 280.0f32.min(self.w - 24.0);
+        let glass = self.glass();
+        let cw = if glass { 284.0f32 } else { 280.0 }.min(self.w - 24.0);
+        let icon = if glass { 52.0 } else { 56.0 };
+        let (name, version) = if glass { (&self.fonts.about_name, &self.fonts.about_version) } else { (&self.fonts.overlay_title, &self.fonts.overlay_hint) };
         // Laid out like an About dialog: icon on top, name, version, credit, one wide OK button.
         // The button is a cue only: any click or key closes the card, as before.
         self.draw_overlay_card(g, cw, 224.0, ease(self.a_info), |card| {
             let line = |top: f32| rect(card.left, card.top + top, cw, 22.0);
-            self.draw_app_icon(g, rect((card.left + card.right) / 2.0 - 28.0, card.top + 20.0, 56.0, 56.0));
-            g.text("Scratchpad", &self.fonts.overlay_title, line(86.0), p.fg, DWRITE_TEXT_ALIGNMENT_CENTER);
-            g.text(&format!("Version {VERSION}"), &self.fonts.overlay_hint, line(108.0), p.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+            self.draw_app_icon(g, rect((card.left + card.right) / 2.0 - icon / 2.0, card.top + 20.0, icon, icon));
+            g.text("Scratchpad", name, line(84.0), p.fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+            g.text(&format!("Version {VERSION}"), version, line(107.0), if glass { p.fg } else { p.muted }, DWRITE_TEXT_ALIGNMENT_CENTER);
             g.text("Made by Rick ❤️ Claudecode", &self.fonts.overlay_hint, line(140.0), p.fg, DWRITE_TEXT_ALIGNMENT_CENTER);
             let button = rect(card.left + 16.0, card.bottom - 44.0, cw - 32.0, 28.0);
-            if self.glass() {
+            if glass {
                 g.fill_round(button, 14.0, p.highlight);
                 self.draw_glass_edge(g, button, 14.0, 1.0);
                 g.text("OK", &self.fonts.search, button, rgb(255, 255, 255), DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -1579,6 +1668,26 @@ impl App {
             self.save_note(true);
         }
         self.invalidate();
+    }
+
+    /// Brings back the note as a daily copy holds it. The current note is saved and kept as a
+    /// copy next to it first, and the change is one undo step.
+    unsafe fn restore_backup(&mut self, index: usize) {
+        let Some((_, file)) = settings::daily_backups(&self.note_path).into_iter().nth(index) else { return };
+        let text = settings::load_note(&file);
+        if text == self.editor.text_string() {
+            return;
+        }
+        let _ = KillTimer(self.hwnd, T_SAVE);
+        self.save_note(false);
+        settings::backup_note(&self.note_path, &timestamp());
+        self.editor.select_all();
+        self.editor.insert(&text.encode_utf16().collect::<Vec<u16>>(), Edit::Other);
+        self.editor.set_caret(0, false);
+        self.search = None;
+        self.editor.highlights.clear();
+        self.update_stats();
+        self.after_edit();
     }
 
     // ---------- Search ----------
@@ -1938,6 +2047,11 @@ impl App {
                 self.cmds.push(Cmd::Hide);
                 return true;
             }
+            VK_F5 => {
+                self.editor.insert(&date_time().encode_utf16().collect::<Vec<u16>>(), Edit::Other);
+                edited = true;
+            }
+            VK_F9 => edited = self.editor.sort_lines(),
             _ if ctrl => match vk {
                 0x46 => {
                     self.open_search(false);
@@ -1960,6 +2074,7 @@ impl App {
                     edited = true;
                 }
                 0x4B if shift => edited = self.editor.delete_lines(),
+                0x55 if shift => edited = self.editor.toggle_case(),
                 0x41 => self.editor.select_all(),
                 0x43 => self.copy(),
                 0x58 => {
@@ -2011,6 +2126,9 @@ impl App {
         // Only a plain letter fades in; a completed bracket pair or a replaced selection does not.
         if self.editor.text.len() == len + 1 && self.editor.caret == caret + 1 {
             self.editor.note_typed(caret);
+        }
+        if c == 0x3D && self.settings.calculate {
+            self.editor.calculate();
         }
         self.after_edit();
     }
@@ -2299,6 +2417,24 @@ impl App {
                 self.apply_font();
             }
             ID_AUTO_PAIRS => self.settings.auto_pairs = !self.settings.auto_pairs,
+            ID_CALCULATE => self.settings.calculate = !self.settings.calculate,
+            ID_INSERT_DATE => {
+                self.editor.insert(&date_time().encode_utf16().collect::<Vec<u16>>(), Edit::Other);
+                self.after_edit();
+            }
+            ID_SORT => {
+                if self.editor.sort_lines() {
+                    self.after_edit();
+                }
+            }
+            ID_CASE => {
+                if self.editor.toggle_case() {
+                    self.after_edit();
+                }
+            }
+            ID_RESTORE => self.cmds.push(Cmd::BackupMenu),
+            ID_RESET_WINDOW => self.cmds.push(Cmd::ResetWindow),
+            ID_BACKUP..=239 => self.restore_backup(id - ID_BACKUP),
             ID_ANIMATED_TYPING => {
                 self.settings.animated_typing = !self.settings.animated_typing;
                 self.editor.animate = self.settings.animated_typing;
@@ -2497,7 +2633,6 @@ impl App {
                     let area = self.caret_area();
                     let _ = InvalidateRect(self.hwnd, Some(&area), false);
                 }
-                T_ANIM => self.tick_animation(),
                 T_SCROLLBAR => {
                     let _ = KillTimer(self.hwnd, T_SCROLLBAR);
                     self.scroll_recent = false;
@@ -2522,7 +2657,18 @@ impl App {
                 _ => {}
             },
             WM_SHOW_REQUEST => self.cmds.push(Cmd::Show),
-            WM_LATE_INIT => self.add_tray(),
+            WM_LATE_INIT => {
+                self.add_tray();
+                self.update_pace();
+            }
+            WM_FRAME => {
+                FRAME_QUEUED.store(false, Ordering::Relaxed);
+                if FRAMES_WANTED.load(Ordering::Relaxed) {
+                    self.tick_animation();
+                }
+            }
+            // Another screen or another mode may refresh at another rate.
+            WM_DISPLAYCHANGE | WM_EXITSIZEMOVE => self.update_pace(),
             // Closing (traffic light, taskbar) only hides; the app keeps running for the hotkey.
             WM_CLOSE => self.cmds.push(if self.exiting { Cmd::Exit } else { Cmd::Hide }),
             WM_QUERYENDSESSION => {
@@ -2596,6 +2742,16 @@ unsafe fn run_commands(hwnd: HWND, cell: &RefCell<App>) {
                 }
                 Cmd::TrayMenu => cell.borrow_mut().open_menu(menu::Which::Tray),
                 Cmd::EditMenu => cell.borrow_mut().open_menu(menu::Which::Edit),
+                Cmd::BackupMenu => cell.borrow_mut().open_menu(menu::Which::Backups),
+                Cmd::ResetWindow => {
+                    if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    let mut app = cell.borrow_mut();
+                    app.settings.maximized = false;
+                    app.cmds.push(Cmd::SetRect(default_rect()));
+                    app.cmds.push(Cmd::Show);
+                }
                 Cmd::OpenUrl(url) => {
                     ShellExecuteW(hwnd, w!("open"), PCWSTR(wide(&url).as_ptr()), None, None, SW_SHOWNORMAL);
                 }
@@ -2783,12 +2939,17 @@ fn initial_rect(settings: &Settings) -> RECT {
                 return saved;
             }
         }
-        let scale = GetDpiForSystem() as f32 / 96.0;
-        let (width, height) = ((560.0 * scale) as i32, (680.0 * scale) as i32);
-        let left = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
-        let top = (GetSystemMetrics(SM_CYSCREEN) - height) / 2;
-        RECT { left, top, right: left + width, bottom: top + height }
+        default_rect()
     }
+}
+
+/// Size and place of a first start: in the middle of the main screen.
+unsafe fn default_rect() -> RECT {
+    let scale = GetDpiForSystem() as f32 / 96.0;
+    let (width, height) = ((560.0 * scale) as i32, (680.0 * scale) as i32);
+    let left = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
+    let top = (GetSystemMetrics(SM_CYSCREEN) - height) / 2;
+    RECT { left, top, right: left + width, bottom: top + height }
 }
 
 unsafe fn run() -> Result<()> {
